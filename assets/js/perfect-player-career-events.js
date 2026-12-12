@@ -760,6 +760,8 @@ function settleCareerExperienceGame(key, stats, result, options) {
     var passed = task.kind === 'minutes' ? minutes >= task.target : task.kind === 'recovery' ? minutes <= task.target : !!(result && result.won);
     if (passed) task.successful++;
     task.remaining--;
+    if (result) result.assignment = task.title + ' · ' + task.successful + '/' + task.total +
+      ' 场达标 · ' + (task.remaining > 0 ? '还剩 ' + task.remaining + ' 场' : '已结束');
     if (task.remaining <= 0) {
       var criterion = task.kind === 'minutes' ? '达到 ' + task.target + ' 分钟' : task.kind === 'recovery' ? '守住 ' + task.target + ' 分钟上限' : '球队获胜';
       e.feedback = { title:task.title, text:task.title + '结束：出战 ' + task.played + ' 场，场均 ' + (task.played ? (task.minutes/task.played).toFixed(1) : '0') +
@@ -923,3 +925,4 @@ window.PP_CAREER_EVENTS = {
   showFeedback:showCareerExperienceFeedback, pauseForCoach:pauseCareerSimulationForCoach,
   getCoachAuthority:getCareerCoachAuthority, getCoachCandidates:getCareerCoachCandidates, hireCoach:hireCareerCoach
 };
+if (window.__PP_builds) window.__PP_builds['career-events'] = '20261213';

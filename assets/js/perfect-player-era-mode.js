@@ -611,7 +611,7 @@
     if (suffix && localized.length) localized[localized.length - 1] = suffix + localized[localized.length - 1];
     return localized.join('-');
   }
-  function replaceWeakest(team, player) {
+  function replaceWeakest(team, player, annualDraft) {
     var roster = NBA2K_DATA[team] || (NBA2K_DATA[team] = []);
     var duplicate = roster.some(function(p) { return p && String(p.name).toLowerCase() === String(player.name).toLowerCase(); });
     if (duplicate) return false;
@@ -630,7 +630,9 @@
       if (weakest < 0) roster.forEach(function(p, idx) {
         if (p && !p._isUser && (weakest < 0 || Number(p.ovr) < Number(roster[weakest].ovr))) weakest = idx;
       });
-      if (weakest >= 0) roster.splice(weakest, 1);
+      if (weakest < 0) return false;
+      var cut = roster.splice(weakest, 1)[0];
+      if (annualDraft) releaseLeaguePlayer(cut, team);
     }
     roster.push(player);
     return true;
@@ -732,6 +734,9 @@
     var repaired = 0;
     var overdueHistoricalRetirees = [];
     var activeNames = {};
+    (STATE._freeAgentPool || []).forEach(function(player) {
+      activeNames[nameKey(player.nameEN || player.name)] = true;
+    });
     var elapsed = Number(STATE.career && STATE.career.seasonCount || 0);
     var currentYear = start + elapsed;
     Object.keys(NBA2K_DATA || {}).forEach(function(team) {
@@ -826,7 +831,12 @@
     var last = ERA_ROOKIE_LAST[(seq * 7 + year) % ERA_ROOKIE_LAST.length];
     player.name = 'Era_Prospect_' + year + '_' + seq;
     player.nameEN = 'Era Prospect ' + year + '-' + seq;
+    player._leaguePlayerId = 'era-rookie:' + year + ':' + seq;
     player.cname = first + '-' + last;
+    var occupied = NBA2K_TEAMS.some(function(team) {
+      return (NBA2K_DATA[team] || []).some(function(member) { return member.cname === player.cname; });
+    }) || (STATE._freeAgentPool || []).some(function(member) { return member.cname === player.cname; });
+    if (occupied) player.cname += '（' + year + '届' + seq + '）';
     player._eraRoster = true;
     player._eraGenerated = true;
     player._draftYear = Number(year) || null;
@@ -880,8 +890,21 @@
       var age = row.birth ? year + years - Number(row.birth) : (Number(row.age) || 20) + years;
       var player = makePlayer(row, { ovr:ovr, age:age, targetAge:age, draftYear:year,
         eraStart:Number(STATE.eraStart), ratingKind:'rookie' });
-      removeEraPlayerFromOtherTeams(row.nameEn || row.name, team);
-      if (replaceWeakest(team, player)) {
+      player._enterYear = year;
+      if (recordChanges) {
+        var present = function(member) {
+          if (member._isUser || member._eraGenerated) return false;
+          if (player.nbaId && member.nbaId) return player.nbaId === member.nbaId;
+          return nameKey(member.nameEN || member.nameEn || member.name) === nameKey(player.nameEN || player.name)
+            && (!member._draftYear || Number(member._draftYear) === year);
+        };
+        if (NBA2K_TEAMS.some(function(t) { return (NBA2K_DATA[t] || []).some(present); }) ||
+            (STATE._freeAgentPool || []).some(present)) return;
+        player.contract = randomContractByAge(getLeaguePlayerAge(player));
+      } else {
+        removeEraPlayerFromOtherTeams(row.nameEn || row.name, team);
+      }
+      if (replaceWeakest(team, player, recordChanges)) {
         added++;
         if (recordChanges) {
           STATE._leagueChanges = STATE._leagueChanges || {};
@@ -970,9 +993,22 @@
     var snapshot=global.PP_ERA_OPENING_MEMBERSHIP;
     if(Number(STATE.eraStart)!==2003||year<2004||NBA2K_TEAMS.indexOf('CHA')>=0||!snapshot)return;
     var catalog=collectOpeningCatalog();
+    var pool = STATE._freeAgentPool || [];
+    var opening = makeOpeningRoster(snapshot.expansion2004,'CHA',2004,catalog);
+    NBA2K_DATA.CHA = opening.map(function(player) {
+      var key = nameKey(player.nameEN || player.name);
+      function matches(member) { return !member._isUser && nameKey(member.nameEN || member.name) === key; }
+      for (var i = 0; i < NBA2K_TEAMS.length; i++) {
+        var roster = NBA2K_DATA[NBA2K_TEAMS[i]] || [];
+        var index = roster.findIndex(matches);
+        if (index >= 0) return roster.splice(index, 1)[0];
+      }
+      var poolIndex = pool.findIndex(matches);
+      if (poolIndex >= 0) player = pool.splice(poolIndex, 1)[0];
+      if (!(player.contract > 0)) player.contract = randomContractByAge(getLeaguePlayerAge(player));
+      return player;
+    });
     NBA2K_TEAMS.push('CHA');NBA2K_TEAMS.sort();
-    snapshot.expansion2004.forEach(function(row) { removeEraPlayerFromOtherTeams(row[0],'CHA'); });
-    NBA2K_DATA.CHA=makeOpeningRoster(snapshot.expansion2004,'CHA',2004,catalog);
     STATE._leagueChanges=STATE._leagueChanges||{};
     STATE._leagueChanges.expansion='夏洛特山猫加入联盟';
   }
@@ -1101,7 +1137,8 @@
       STATE._leagueChanges.rookies = STATE._leagueChanges.rookies || [];
       for (var i = 0; i < order.length; i++) {
         var rookie = generateEraRookie(order[i], year);
-        if (replaceWeakest(order[i], rookie)) STATE._leagueChanges.rookies.push({ name:rookie.cname, team:order[i], historical:false, draftYear:year });
+        rookie.contract = randomContractByAge(getLeaguePlayerAge(rookie));
+        if (replaceWeakest(order[i], rookie, true)) STATE._leagueChanges.rookies.push({ name:rookie.cname, team:order[i], historical:false, draftYear:year });
       }
       if (typeof clearLineupCache === 'function') clearLineupCache();
       return;
@@ -1120,3 +1157,4 @@
     peakOvrFor:peakOvrFor
   };
 })(window);
+if (window.__PP_builds) window.__PP_builds['era-mode'] = '20261213';

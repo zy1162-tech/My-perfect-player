@@ -42,7 +42,7 @@ const LIVE_FNS = [
   'remainingMins', 'remainingPossFor', 'neededPPP'
 ];
 const CORE_FNS = [
-  'softCap99', 'simSkill01', 'getSimPrimaryPosition', 'allocateIntegerTotal',
+  'getSeasonStartYear', 'getSeasonEnvironment', 'constrainTeamTotals', 'softCap99', 'simSkill01', 'getSimPrimaryPosition', 'allocateIntegerTotal',
   'positionScoringRating', 'shotPriorityRating', 'calcPlayerCreationRating', 'getLegacySimulationEffects', 'generateBoxScore'
 ];
 
@@ -110,7 +110,7 @@ function buildContext(seed, lineups, randomImpl) {
   // 默认用种子 LCG；传 randomImpl 可覆盖（如 box 引擎用 0.5 使手感恒为 1.0）。
   math.random = randomImpl || makeRng(seed);
   const ctx = {
-    Math: math,
+    Math: math, rngNext: math.random, STATE: {},
     parseInt: parseInt, parseFloat: parseFloat, Number: Number, String: String,
     JSON: JSON, Object: Object, Array: Array, Boolean: Boolean,
     isFinite: isFinite, Infinity: Infinity, NaN: NaN,

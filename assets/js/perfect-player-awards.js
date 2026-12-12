@@ -47,10 +47,45 @@
     return start + '-' + String((start + 1) % 100).padStart(2, '0');
   }
 
-  function candidateKey(player, team) {
-    if (player && player._isUser) return '__USER__';
+  function legacyCandidateKey(player, team) {
     var identity = player && (player.nameEN || player.name || player.cname);
     return 'player:' + String(identity || team || 'unknown').toLowerCase();
+  }
+
+  function candidateKey(player, team) {
+    if (player && player._isUser) return '__USER__';
+    if (player && player._leaguePlayerId) return 'id:' + player._leaguePlayerId;
+    return legacyCandidateKey(player, team);
+  }
+
+  function ensureLeagueCandidateKeys() {
+    var groups = new Map(), usedIds = new Set();
+    function collect(player, team) {
+      if (!player || player._isUser) return;
+      var key = legacyCandidateKey(player, team);
+      if (!groups.has(key)) groups.set(key, new Set());
+      groups.get(key).add(player);
+    }
+    NBA2K_TEAMS.forEach(function(team) {
+      (NBA2K_DATA[team] || []).forEach(function(player) { collect(player, team); });
+    });
+    (STATE._freeAgentPool || []).forEach(function(player) { collect(player); });
+    groups.forEach(function(players) {
+      players.forEach(function(player) {
+        if (player._leaguePlayerId && !usedIds.has(player._leaguePlayerId)) {
+          usedIds.add(player._leaguePlayerId);
+          return;
+        }
+        var generated = /^(Rookie_|Era_Prospect_|Draft2026_)/.test(player.name || '');
+        if (player._leaguePlayerId || generated || players.size > 1) {
+          do {
+            STATE._leagueIdentitySeq = (Number(STATE._leagueIdentitySeq) || 0) + 1;
+            player._leaguePlayerId = 'legacy:' + STATE._leagueIdentitySeq;
+          } while (usedIds.has(player._leaguePlayerId));
+          usedIds.add(player._leaguePlayerId);
+        }
+      });
+    });
   }
 
   function teamRecord(team) {
@@ -173,8 +208,9 @@
 
   function isLeagueRookie(player, seasonStart) {
     if (!player) return false;
-    if (player._enterYear == null && (player.type === '新秀' || /^Draft2026_|^Rookie_/.test(String(player.name || '')))) {
-      player._enterYear = seasonStart;
+    if (player._enterYear == null) {
+      if (player._ratingKind === 'rookie' && Number(player._draftYear) > 0) player._enterYear = Number(player._draftYear);
+      else if (player.type === '新秀') player._enterYear = seasonStart;
     }
     return n(player._enterYear, -1) === seasonStart;
   }
@@ -205,6 +241,7 @@
     var history = (STATE.career && STATE.career.leagueAwardHistory) || {};
     var gameCap = asOfGame == null ? 82 : n(asOfGame, 82);
     var candidates = [];
+    ensureLeagueCandidateKeys();
     (NBA2K_TEAMS || []).forEach(function(team) {
       var context = teamContexts[team] || { wins:0, losses:0, winPct:0.5, leagueRank:30, teamDefense:0.5 };
       (NBA2K_DATA[team] || []).forEach(function(player) {
@@ -594,6 +631,7 @@
         label:label,
         winner:winner ? winner.name : '无符合资格球员',
         winnerEN:winner ? winner.nameEN : '',
+        winnerKey:winner ? winner.key : '',
         team:winner ? winner.team : '',
         isUser:!!(winner && winner.isUser),
         userRank:userRank,
@@ -777,8 +815,8 @@
 
   function storeLeagueAwardHistory(candidates) {
     if (!STATE.career) return;
-    STATE.career.leagueAwardHistory = STATE.career.leagueAwardHistory || {};
-    var history = STATE.career.leagueAwardHistory;
+    // 进步奖只比较上季，过往奖项结果已单独归档。
+    var history = STATE.career.leagueAwardHistory = {};
     candidates.filter(function(candidate) { return !candidate.isUser; }).forEach(function(candidate) {
       history[candidate.key] = {
         pts:candidate.pts, reb:candidate.reb, ast:candidate.ast, stl:candidate.stl, blk:candidate.blk,
@@ -882,3 +920,4 @@
   window.PERFECT_PLAYER_AWARD_ENGINE = api;
   calcSeasonAwards = calculateRealisticSeasonAwards;
 })();
+if (window.__PP_builds) window.__PP_builds['awards'] = '20261213';

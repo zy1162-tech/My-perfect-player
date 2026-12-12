@@ -1,6 +1,6 @@
 /**
- * Local scoring bench (no browser). Mirrors generatePlayerStatsNew FGA/PTS math
- * so we can compare profiles vs real NBA anchors before shipping.
+ * Historical approximation of the simplified scoring formula. This does not
+ * measure the possession engine used by normal player games.
  *
  * Usage: node tools/bench-user-scoring.js
  */
@@ -91,7 +91,7 @@ function expectedPts(attrs, pos, ovr, scale) {
   var creation = calcPlayerCreationRating(attrs, pos);
   var creation01 = simSkill01(creation);
   var posUsage = { PG: 0.005, SG: 0.012, SF: 0.004, PF: -0.004, C: -0.002 };
-  var usage = Math.max(0.10, Math.min(0.39, 0.10 + Math.pow(creation01, 1.24) * 0.27 + (posUsage[pos] || 0)));
+  var usage = Math.max(0.10, Math.min(0.36, 0.10 + Math.pow(creation01, 1.24) * 0.27 + (posUsage[pos] || 0)));
   var teamFGA = pace * 0.896;
   var scoringAverage = ((parseInt(attrs.threePT, 10) || 50) + (parseInt(attrs.MID, 10) || 50) + (parseInt(attrs.FIN, 10) || 50)) / 3;
   var aggression = Math.max(0.78, Math.min(1.12, 0.96 + (scoringAverage - 70) * 0.004));

@@ -7,6 +7,9 @@ const {chromium} = require('playwright');
 
 (async () => {
   const {createSimulation} = await import('./bench-era-baseline.mjs');
+  const {runCareerChecks} = await import('./check-career.mjs');
+  const marketChecks = runCareerChecks();
+  const offlineAssets = await require('./check-offline.cjs').checkOffline();
   for (const era of ['current',2003,2010,2016]) {
     const {context:c,state:s} = createSimulation(era,194);
     const result = c.simulate82StyleMatchup('LAL','BOS',{neutralState:true});
@@ -29,7 +32,8 @@ const {chromium} = require('playwright');
   const errors=[];
   page.on('pageerror',error=>errors.push(String(error)));
   try {
-    await page.goto(process.argv[2] || pathToFileURL(path.resolve(__dirname,'../nba-perfect-player.html')).href);
+    const url = process.argv[2] || pathToFileURL(path.resolve(__dirname,'../nba-perfect-player.html')).href;
+    await page.goto(url);
     await page.waitForFunction(()=>window.__PP_booted);
     await page.waitForSelector('#pp-boot',{state:'detached'});
     await page.evaluate(()=>window.__PP_ensure(['career','story']));
@@ -132,7 +136,121 @@ const {chromium} = require('playwright');
     await page.waitForFunction(()=>STATE.season.games.length===1);
     assert.equal(await page.evaluate(()=>STATE.season.schedule.filter(g=>g.simulated).length),1);
     assert.equal(await page.evaluate(()=>STATE.season.simulationPaused),true);
+
+    const failedExit = await page.evaluate(async()=>{
+      await autoSaveGame();
+      const original = storageSet, stored = await storageGet(MANUAL_SAVE_KEYS[0]);
+      const team = STATE.careerTeam, games = STATE.season.games.length;
+      STATE.attrs.FIN += 1;
+      const pendingRun = regularSeasonRun;
+      STATE.season.simulationPaused=false;
+      setTimeout(regularSeasonRun.next,0);
+      storageSet = () => new Promise((resolve,reject)=>setTimeout(()=>reject(new Error('test: storage full')),250));
+      try {
+        const exited = await exitToHomepage();
+        return {exited,teamUnchanged:STATE.careerTeam===team,gamesUnchanged:STATE.season.games.length===games,
+          screen:document.querySelector('.screen.active').id,paused:STATE.season.simulationPaused,
+          inert:document.getElementById('app').inert,toast:document.getElementById('manual-save-toast').textContent,
+          runWaiting:regularSeasonRun===pendingRun && regularSeasonRun.waiting,
+          saveUnchanged:await storageGet(MANUAL_SAVE_KEYS[0])===stored};
+      } finally {storageSet=original;}
+    });
+    assert.equal(failedExit.exited,false);assert.equal(failedExit.teamUnchanged,true);assert.equal(failedExit.gamesUnchanged,true);
+    assert.equal(failedExit.screen,'screen-season');assert.equal(failedExit.paused,true);assert.equal(failedExit.inert,false);
+    assert.equal(failedExit.saveUnchanged,true);assert.match(failedExit.toast,/保存失败/);
+    assert.equal(failedExit.runWaiting,true);
+    const retryExit = await page.evaluate(async()=>{
+      const fin=STATE.attrs.FIN, original=storageSet;let writes=0;
+      storageSet=(...args)=>{writes++;return original(...args);};
+      try {
+        const first=exitToHomepage(), second=exitToHomepage(), blocked=document.getElementById('app').inert;
+        await first;
+        const screen=document.querySelector('.screen.active').id;
+        await manualLoadGame(1);
+        return {samePromise:first===second,writes,blocked,screen,restoredFin:STATE.attrs.FIN===fin,inert:document.getElementById('app').inert};
+      } finally {storageSet=original;}
+    });
+    assert.equal(retryExit.samePromise,true);assert.equal(retryExit.writes,1);assert.equal(retryExit.blocked,true);
+    assert.equal(retryExit.screen,'screen-menu');assert.equal(retryExit.restoredFin,true);assert.equal(retryExit.inert,false);
+
+    // 保留旧版 Base64 存储外壳的读取兼容。
+    assert.equal(await page.evaluate(async()=>{
+      const fin=STATE.attrs.FIN, key=Object.keys(localStorage).find(k=>k.startsWith('cb_storage:') && k.endsWith(':'+MANUAL_SAVE_KEYS[0]));
+      const raw=localStorage.getItem(key);
+      localStorage.setItem(key,'__b64__:'+btoa(unescape(encodeURIComponent(raw))));
+      STATE.attrs.FIN=0;await manualLoadGame(1);return STATE.attrs.FIN===fin;
+    }),true);
+
+    for (const saved of [false,true]) {
+      await setup();
+      const playoffExit=await page.evaluate(async saved=>{
+        STATE.season.isPlayoffs=true;
+        const season=STATE.season,original=autoSaveGame;let release,completed=0;
+        const pending=new Promise(resolve=>{release=resolve;});
+        autoSaveGame=()=>pending;
+        try {
+          const exiting=exitToHomepage();
+          simOnePlayoffGame('finals',0,'LAL','BOS',true,4,4,0,[],[],'总决赛',()=>{completed++;});
+          const before=completed;release(saved);await exiting;
+          return {before,completed,sameSeason:STATE.season===season};
+        } finally {autoSaveGame=original;}
+      },saved);
+      assert.equal(playoffExit.before,0);
+      assert.equal(playoffExit.completed,saved ? 0 : 1);
+      assert.equal(playoffExit.sameSeason,!saved);
+    }
+
+    await setup();await page.evaluate(()=>{showScreen('screen-season');renderSeasonScreenDOM();});
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('.ce-hub-actions button').filter({hasText:'球队与教练'}).click();
+    assert.equal(await page.locator('#career-coach-modal .ce-choice').count(),5);
+    assert.equal(await page.locator('#career-coach-modal .ce-choice:disabled').count(),5);
+    await page.getByRole('button',{name:'返回',exact:true}).click();
+    await page.evaluate(()=>{getNextSeasonMods().teamChemistry=6;});
+    await page.locator('.ce-hub-actions button').filter({hasText:'球队与教练'}).click();
+    await page.locator('#career-coach-modal .ce-choice').filter({hasText:'五外空间'}).click();
+    assert.equal(await page.evaluate(()=>STATE.teamSystems[STATE.careerTeam]),'five_out');
+
+    await page.evaluate(()=>window.__PP_ensure('live'));
+    const matchChecks = await require('./check-matches.cjs').checkMatches(page,setup);
+    await setup();
+    await page.evaluate(()=>{
+      window.__watchFinished=0;
+      const career = structuredClone(STATE.career), bias = STATE.season._usageBias;
+      _rngState = {s:891763,c:0};
+      const signature = pack => JSON.stringify([pack.result.boxScore,pack.stats,_rngState]);
+      const expected = signature(skipUserGamePack('BOS',false,0,null,null,{teamAHome:true}));
+      STATE.career = career;
+      STATE.season._usageBias = bias;
+      _rngState = {s:891763,c:0};
+      PP_LIVE.playTheaterWatch({teamA:'LAL',teamB:'BOS',options:{teamAHome:true}},pack=>{
+        window.__watchFinished++;
+        window.__watchMatchesSkip = signature(pack) === expected;
+      });
+    });
+    await page.locator('#pp-live-pause').click();
+    const viewports=[[390,844],[375,667],[320,640],[844,390],[960,540],[1366,768]];
+    async function reachable(selector) {
+      assert.equal(await page.locator(selector).evaluate(e=>{
+        const r=e.getBoundingClientRect(),card=e.closest('.pp-live-card').getBoundingClientRect();
+        return r.top>=card.top && r.bottom<=card.bottom+1 && r.top>=0 && r.bottom<=innerHeight &&
+          e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }),true,selector+' must be visible and clickable');
+    }
+    for (const [width,height] of viewports) {
+      await page.setViewportSize({width,height});await fits();
+      for(const id of ['#pp-live-pause','#pp-live-fast','#pp-live-end']) await reachable(id);
+    }
+    await page.setViewportSize({width:320,height:640});
+    await picture('game-live-mobile');
+    await page.locator('#pp-live-end').click();await page.waitForSelector('#pp-live-continue');
+    for (const [width,height] of viewports) {await page.setViewportSize({width,height});await reachable('#pp-live-continue');}
+    await page.locator('#pp-live-continue').click();
+    assert.equal(await page.evaluate(()=>window.__watchFinished),1);
+    assert.equal(await page.evaluate(()=>window.__watchMatchesSkip),true);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({ok:true,eras:4,save:restored,contracts,random,years,pageErrors:errors}));
+    const recovery = await require('./check-recovery.cjs').checkRecovery(browser,url);
+    const playoffs = await require('./check-playoffs.cjs').checkPlayoffs(browser,url);
+    console.log(JSON.stringify({ok:true,matchChecks,offlineAssets,marketEras:marketChecks.markets.length, recovery, playoffCases:playoffs.cases, eras:4,save:restored,contracts,random,years,failedExit,retryExit,liveViewports:viewports.length,pageErrors:errors}));
   } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
