@@ -123,6 +123,7 @@
     var eng = engine();
     if (eng && eng.candidateKey) return eng.candidateKey(p, team);
     if (p && p._isUser) return '__USER__';
+    if (p && p._leaguePlayerId) return 'id:' + p._leaguePlayerId;
     var identity = p && (p.nameEN || p.name || p.cname);
     return 'player:' + String(identity || team || 'unknown').toLowerCase();
   }
@@ -174,27 +175,36 @@
     if (!slim) return null;
     if (slim.isUser) return buildUserLivePlayer();
     var wantKey = slimId(slim);
-    var teams = window.NBA2K_TEAMS || Object.keys(window.NBA2K_DATA || {});
+    var teams = NBA2K_TEAMS;
+    var hasPersistentId = wantKey.indexOf('id:') === 0;
+    var matches = [], nameMatches = [];
+    function livePlayer(p, team, key) {
+      var live = Object.assign({}, p);
+      live._nbaTeam = team;
+      live._asKey = key;
+      live._allStarScore = slim.allStarScore;
+      live._mvpScore = slim.mvpScore;
+      if (slim.ovr != null) live._lineupOvr = n(slim.ovr, live.ovr);
+      return live;
+    }
     for (var ti = 0; ti < teams.length; ti++) {
       var team = teams[ti];
-      var list = (window.NBA2K_DATA && window.NBA2K_DATA[team]) || [];
+      if (!hasPersistentId && slim.team && team !== slim.team) continue;
+      var list = NBA2K_DATA[team] || [];
       for (var i = 0; i < list.length; i++) {
         var p = list[i];
         if (!p || p._isUser) continue;
         var key = candidateKeyFor(p, team);
-        if (key === wantKey
-          || (slim.nameEN && (p.nameEN === slim.nameEN || p.name === slim.nameEN))
-          || (slim.name && (p.cname === slim.name || p.name === slim.name))) {
-          var live = Object.assign({}, p);
-          live._nbaTeam = team;
-          live._asKey = key;
-          live._allStarScore = slim.allStarScore;
-          live._mvpScore = slim.mvpScore;
-          if (slim.ovr != null) live._lineupOvr = n(slim.ovr, live.ovr);
-          return live;
-        }
+        if (key === wantKey) matches.push({ player:p, team:team, key:key });
+        else if (!hasPersistentId && (
+          (slim.nameEN && (p.nameEN === slim.nameEN || p.name === slim.nameEN))
+          || (!slim.nameEN && slim.name && (p.cname === slim.name || p.name === slim.name))
+        )) nameMatches.push({ player:p, team:team, key:key });
       }
     }
+    var found = matches.length === 1 && (hasPersistentId || nameMatches.length === 0) ? matches[0]
+      : (!matches.length && nameMatches.length === 1 ? nameMatches[0] : null);
+    if (found) return livePlayer(found.player, found.team, found.key);
     return {
       name: slim.name || slim.nameEN || '球员',
       cname: slim.name || slim.nameEN || '球员',
@@ -1248,3 +1258,4 @@
     simulateDraft: simulateDraft
   };
 })();
+if (window.__PP_builds) window.__PP_builds['allstar'] = '20261213';

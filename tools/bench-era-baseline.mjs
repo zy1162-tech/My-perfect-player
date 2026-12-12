@@ -1,5 +1,5 @@
 // Production-engine baseline. No browser storage, UI callbacks or game parameters are changed.
-// node tools/bench-era-baseline.mjs [gamesPerEra=2610] [growthTrials=32] [seed=20261001]
+// node tools/bench-era-baseline.mjs [gamesPerEra=默认六轮] [growthTrials=32] [seed=20261001]
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -82,8 +82,8 @@ function ageBand(age) {
   return age <= 22 ? '18-22' : age <= 25 ? '23-25' : age <= 29 ? '26-29' : age <= 33 ? '30-33' : age <= 37 ? '34-37' : '38+';
 }
 
-export function runBaseline({ gamesPerEra = 2610, growthTrials = 32, seed = 20261001 } = {}) {
-  assert.ok(Number.isInteger(gamesPerEra) && gamesPerEra > 0);
+export function runBaseline({ gamesPerEra = null, growthTrials = 32, seed = 20261001 } = {}) {
+  assert.ok(gamesPerEra === null || (Number.isInteger(gamesPerEra) && gamesPerEra > 0));
   assert.ok(Number.isInteger(growthTrials) && growthTrials > 0);
   assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff);
   const report = {
@@ -93,12 +93,15 @@ export function runBaseline({ gamesPerEra = 2610, growthTrials = 32, seed = 2026
   };
   for (const [eraIndex, era] of [2003, 2010, 2016, 'current'].entries()) {
     const { context:c, state, teams, rosters } = createSimulation(era, seed + eraIndex);
+    for (const t of teams) assert.equal(new Set(Object.values(c.calcTeamLineup(t).starters)).size,5,'每队都要排满五个不重复的首发');
     const teamMetrics = {}, playerMetrics = {}, roles = {}, growth = {}, retirement = {};
     const pairs = teams.flatMap((a, i) => teams.slice(i + 1).map(b => [a, b]));
     const appearances = Object.fromEntries(teams.map(team => [team, 0]));
     const totals = { pts:0, fgm:0, fga:0, threeM:0, threeA:0, ftm:0, fta:0 };
     let overtimeGames = 0;
-    for (let game = 0; game < gamesPerEra; game++) {
+    // 默认六轮循环。29 支球队每轮 406 场，避免重复抽取前排球队。
+    const sampledGames = gamesPerEra ?? pairs.length * 6;
+    for (let game = 0; game < sampledGames; game++) {
       const [a, b] = pairs[game % pairs.length];
       const result = c.simulate82StyleMatchup(a, b, {
         teamAHome:Math.floor(game / pairs.length) % 2 === 0, neutralState:true
@@ -109,11 +112,16 @@ export function runBaseline({ gamesPerEra = 2610, growthTrials = 32, seed = 2026
         const rows = result.boxScore[team];
         const sums = Object.fromEntries(['pts','mins','fgm','fga','threeM','threeA','ftm','fta','reb','ast','stl','blk','tov'].map(key =>
           [key, rows.reduce((sum, row) => sum + row[key], 0)]));
+        const opp = result.boxScore[team === a ? b : a];
+        assert.ok(sums.stl <= opp.reduce((n,row)=>n+row.tov,0), 'steals require opponent turnovers');
+        assert.ok(sums.ast <= sums.fgm, 'assists require made shots');
+        assert.ok(rows.concat(opp).reduce((n,r)=>n+r.fga-r.fgm+r.fta-r.ftm-r.reb,0)>=0, 'rebounds require misses');
         assert.equal(sums.pts, score, 'box score must conserve team points');
-        assert.equal(sums.mins, 240, 'current box engine always allocates 240 minutes, including overtime');
+        assert.equal(sums.mins, 240 + result.ot * 25, 'team minutes include five players for every overtime period');
         for (const row of rows) {
           assert.ok(Object.keys(sums).every(key => Number.isFinite(row[key]) && row[key] >= 0));
           assert.ok(row.fgm <= row.fga && row.threeM <= row.threeA && row.threeM <= row.fgm && row.threeA <= row.fga && row.ftm <= row.fta);
+          assert.ok(row.fgm-row.threeM <= row.fga-row.threeA,'two-point makes cannot exceed attempts');
           assert.equal(row.pts, 2 * row.fgm + row.threeM + row.ftm, 'individual shooting must explain points');
         }
         add(teamMetrics, {
@@ -172,7 +180,7 @@ export function runBaseline({ gamesPerEra = 2610, growthTrials = 32, seed = 2026
       openingPlayers:Object.values(opening).flat().length,
       ageAnomalies,
       duplicateIdentities:[...identities.values()].filter(rows => rows.length > 1),
-      teamAppearances:appearances, overtimeGames,
+      sampledGames, teamAppearances:appearances, overtimeGames,
       weightedShooting:{ fgPct:totals.fgm / totals.fga, threePct:totals.threeM / totals.threeA, ftPct:totals.ftm / totals.fta, threeAttemptShare:totals.threeA / totals.fga },
       teams:distributions(teamMetrics), players:distributions(playerMetrics),
       roles:Object.fromEntries(Object.entries(roles).map(([key, value]) => [key, distributions(value)])),
@@ -184,6 +192,6 @@ export function runBaseline({ gamesPerEra = 2610, growthTrials = 32, seed = 2026
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [gamesPerEra = 2610, growthTrials = 32, seed = 20261001] = process.argv.slice(2).map(Number);
+  const [gamesPerEra = null, growthTrials = 32, seed = 20261001] = process.argv.slice(2).map(Number);
   console.log(JSON.stringify(runBaseline({ gamesPerEra, growthTrials, seed }), null, 2));
 }

@@ -85,6 +85,8 @@ function scaleHurtStats(stats, severity) {
   out.fta = Math.max(0, out.fta || 0);
   out.ftm = Math.min(out.ftm || 0, out.fta);
   out.mins = Math.max(8, Math.round((stats.mins || 28) * minsFactor));
+  out.fgm = out.threeM + Math.min(out.fga - out.threeA, Math.max(0, out.fgm - out.threeM));
+  out.pts = 2 * out.fgm + out.threeM + out.ftm;
   out.playedThroughInjury = true;
   out.injurySeverity = severity;
   return out;
@@ -1484,4 +1486,4 @@ EVENT_REGISTRY.push({
     return { emoji:'🚑', title:'膝盖半月板手术', body:'你在一次急停转身后坐在地上很久没有起来。队友围过来时，你只是摇头。检查结果出来后，更衣室安静得可怕：半月板撕裂，需要手术处理。球队随后宣布你将缺席本赛季剩余比赛，接下来的一切都从康复室重新开始。', desc:'膝盖半月板手术', _consequence:'injury', _games:games, _majorInjury:true };
   },
 });
-
+if (window.__PP_builds) window.__PP_builds['event-runtime'] = '20261213';

@@ -271,7 +271,7 @@
     var rule = ROSTER_FOCUS[request.focus], roster = NBA2K_DATA[request.team] || [], pool = STATE._freeAgentPool || [];
     if (!rule) { request.result = '管理层按原计划完成补强。'; return request; }
     if (request.team !== STATE.careerTeam) { request.result = '你已离队，本次补强建议没有继续执行。'; return request; }
-    if (roster.length >= 12) { request.result = '名单已满，管理层保留了现有队友，没有为补强自动裁员。'; return request; }
+    if (roster.length >= LEAGUE_ROTATION_TARGET) { request.result = '现有名单已达到常规轮换人数，管理层保留现有队友。'; return request; }
     var candidates = pool.filter(function(player) {
       if (!player || player._isUser || !isFinite(Number(player.ovr)) || Number(player.ovr) > 82 || player._origTeam === request.team || roster.indexOf(player) >= 0 || rosterFocusScore(player, request.focus) < 0) return false;
       var pos = (player.pos || 'SF').split('/')[0].trim();
@@ -372,10 +372,8 @@
     roster.splice(rosterIdx, 1);
     rosterCutCandidates = [];
     if (STATE.career.rosterPriority) STATE.career.rosterPriority.status = 'queued';
-    player._origTeam = STATE.careerTeam;
+    releaseLeaguePlayer(player, STATE.careerTeam);
     player._waivedByUser = true;
-    STATE._freeAgentPool = STATE._freeAgentPool || [];
-    STATE._freeAgentPool.push(player);
     STATE._leagueChanges = STATE._leagueChanges || {};
     STATE._leagueChanges.userWaives = STATE._leagueChanges.userWaives || [];
     STATE._leagueChanges.userWaives.push({ name:player.cname || player.name, ovr:player.ovr, from:STATE.careerTeam });
@@ -387,7 +385,7 @@
     if (typeof clearLineupCache === 'function') clearLineupCache();
     var modal = document.getElementById('roster-authority-modal');
     if (modal) modal.remove();
-    showOffseasonResultModal('名单话语权', '管理层接受了你的建议，<strong>' + (player.cname || player.name) + '</strong> 已离队并进入自由市场。球队会在后续招募与自由市场阶段补齐最多 12 人名单。', completeRosterAuthorityFlow);
+    showOffseasonResultModal('名单话语权', '管理层接受了你的建议，<strong>' + (player.cname || player.name) + '</strong> 已离队并进入自由市场。球队会在后续招募与自由市场阶段补强，正式名单最多 15 人。', completeRosterAuthorityFlow);
   };
 
   function showRecruitmentMarket(done) {
@@ -445,17 +443,11 @@
     if (poolIdx >= 0) pool.splice(poolIdx, 1);
     var roster = NBA2K_DATA[STATE.careerTeam] || (NBA2K_DATA[STATE.careerTeam] = []);
     var released = null;
-    if (roster.length >= 12) {
-      var weakestIdx = -1;
-      for (var i = 0; i < roster.length; i++) {
-        var member = roster[i];
-        if (!member || member._isUser) continue;
-        if (weakestIdx < 0 || (Number(member.ovr) || 0) < (Number(roster[weakestIdx].ovr) || 0)) weakestIdx = i;
-      }
+    if (roster.length >= LEAGUE_ROSTER_CAP) {
+      var weakestIdx = weakestLeaguePlayerIndex(roster);
       if (weakestIdx >= 0) {
         released = roster.splice(weakestIdx, 1)[0];
-        released._origTeam = STATE.careerTeam;
-        pool.push(released);
+        releaseLeaguePlayer(released, STATE.careerTeam);
       }
     }
     var fromTeam = player._origTeam || '';
@@ -532,6 +524,7 @@
       case 'assign': assignFreeAgents(); next('move'); break;
       case 'move': maybeMoveUserInOffseason(function() { next('report'); }); break;
       case 'report':
+        reserveCareerRosterSpot();
         if (typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.finalizeOffseasonRosterReport) PP_SEASON_REPORT.finalizeOffseasonRosterReport();
         delete STATE._offseasonMarketStage;
         finishOffseasonPipeline();
@@ -568,3 +561,4 @@
     resumeOffseasonMarket: resumeOffseasonMarket
   };
 })(window);
+if (window.__PP_builds) window.__PP_builds['mod-v4'] = '20261213';

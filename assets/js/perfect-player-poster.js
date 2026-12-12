@@ -3786,9 +3786,7 @@ function applyPostCareerIdentityDelta(amount) {
 function finishPostCareer() {
   STATE.career.flags = STATE.career.flags || {};
   STATE.career.flags.postCareerDone = true;
-  archiveCompletedCareer();
-  clearAutoSaveStorage();
-  showCareerStats(1);
+  return completeCareerArchive('post-career');
 }
 
 var _countdownLegacyEvent = null;
@@ -3886,4 +3884,4 @@ window.PERFECT_PLAYER_CAREER_BALANCE = {
   retirementUsesAgeAndAbility: true,
   trainingPointCosts: { below85:1, from85:2, from90:3, from95:5, from98:7 }
 };
-
+if (window.__PP_builds) window.__PP_builds['poster'] = '20261213';

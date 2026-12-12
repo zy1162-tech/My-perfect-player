@@ -337,12 +337,17 @@ function createFreshCareer() {
 
 function initGame() {
   regularSeasonRun = null;
+  _slotSpinning = false;
+  document.getElementById('pp-load-failure-toast')?.remove();
+  if (STATE._lotteryTimer) clearTimeout(STATE._lotteryTimer);
   delete STATE._contractOfferOptions;
   resetBranchEventTransient();
   if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.resetTransient();
   restoreBaseLeagueRoster();
   _rngState = null;
   _rookieNameSeq = 0;
+  _starRookieQueue = STAR_ROOKIES.slice();
+  _usedRookieCandidateNames = {};
   // 重置状态（保留 gameId 持久不变，直到下一次显式重置）
   Object.assign(STATE, {
     mode: null, position: null,
@@ -362,6 +367,8 @@ function initGame() {
   });
   delete STATE._tpPending;
   delete STATE._trainingConfirmed;
+  delete STATE._retirementOfferPhase;
+  delete STATE._pendingCareerArchive;
   delete STATE._offseasonMarketStage;
   delete STATE._careerSaved;
   delete STATE._offseasonQueue;
@@ -381,6 +388,7 @@ function initGame() {
   delete STATE._offseasonRosterSnapshot;
   delete STATE._offseasonRosterReport;
   delete STATE._freeAgentPool;
+  delete STATE._leagueIdentitySeq;
   delete STATE._draftPending;
   delete STATE._draftSelfPick;
   delete STATE._draftModalStep;
@@ -730,6 +738,7 @@ function buildSlotHTML(itemsHtml) {
   return `
     <div class="br-slot-area">
       <div class="br-slot-label">🎰 随机选队</div>
+      <label class="build-speed"><input type="checkbox" id="skip-build-spin"> 跳过转轮动画</label>
       <div class="br-slot-wrapper">
         <div class="br-slot-machine">
           <div class="br-slot-reel" id="slot-reel">
@@ -755,17 +764,16 @@ function pullHandle() {
   trackEvent({act:"click",blk:"BMC098",pos:"TC3",label:"随机球队-建球员"});
   if (_slotSpinning || STATE.buildPhase === 'lottery') return;
   
-  // Visual: flash the reel to show it's spinning
-  const reel = document.getElementById('slot-reel');
-  if (reel) reel.classList.add('spinning');
-  
-  setTimeout(spinSlotMachine, 200);
+  if (STATE._locking) return;
+  spinSlotMachine();
 }
 
 function spinSlotMachine() {
   if (_slotSpinning) return;
   _slotSpinning = true;
-  
+  const quick = !!document.getElementById('skip-build-spin')?.checked;
+  const owner = STATE.gameId;
+  updateSlotButtons();
   const reel = document.getElementById('slot-reel');
   if (!reel) { _slotSpinning = false; return; }
   
@@ -814,7 +822,8 @@ function spinSlotMachine() {
   reel.style.transform = `translateY(-${finalY}px)`;
   
   // 动画结束后，精确回正到目标位置（去掉过渡，直接对齐）
-  setTimeout(() => {
+  function finishBuildSpin() {
+    if (STATE.gameId !== owner || document.getElementById('slot-reel') !== reel) return;
     reel.classList.remove('spinning');
     
     // ★ 关键修复：无过渡跳转到精确位置，确保显示正确
@@ -841,7 +850,9 @@ function spinSlotMachine() {
     renderLeftAttrs();
     updateSlotButtons();
     showTeamRoster(targetTeam);
-  }, 2800);
+  }
+  if (quick) finishBuildSpin();
+  else setTimeout(finishBuildSpin, 2800);
 }
 
 function isHistoricalBuildActive() {
@@ -1025,7 +1036,7 @@ function renderRosterPlayers(team, shown, allPool) {
 
 /** 当前球队内换一批球员 */
 function rerollTeamPlayers() {
-  if (!STATE.currentTeam || STATE.buildPhase === 'lottery') return;
+  if (_slotSpinning || STATE._locking || !STATE.currentTeam || STATE.buildPhase === 'lottery') return;
   
   const players = getBuildPlayerPool(STATE.currentTeam);
   if (!players.length) {
@@ -1078,7 +1089,9 @@ function pickPlayer(name) {
 }
 
 function recruitBuildPlayer(player) {
-  if (!player || STATE._locking || STATE.buildPhase === 'lottery') return;
+  if (!player || _slotSpinning || STATE._locking || STATE.buildPhase !== 'recruit') return;
+  const owner = STATE.gameId;
+  const delay = document.getElementById('skip-build-spin')?.checked ? 0 : 450;
   STATE.buildRoster = STATE.buildRoster || [];
   STATE.usedPlayers = STATE.usedPlayers || [];
   if (STATE.usedPlayers.indexOf(player.name) >= 0) return;
@@ -1092,13 +1105,15 @@ function recruitBuildPlayer(player) {
 
   if (STATE.buildRoster.length >= 13) {
     setTimeout(function() {
+      if (STATE.gameId !== owner) return;
       STATE._locking = false;
       startAttrLottery();
-    }, 400);
+    }, delay);
     return;
   }
 
   setTimeout(function() {
+    if (STATE.gameId !== owner) return;
     STATE._locking = false;
     STATE.currentTeam = null;
     STATE.selectedPlayer = null;
@@ -1108,7 +1123,7 @@ function recruitBuildPlayer(player) {
     renderLeftAttrs();
     updateSlotButtons();
     renderProgress();
-  }, 450);
+  }, delay);
 }
 
 function startAttrLottery() {
@@ -1165,6 +1180,7 @@ function renderLotteryPanel() {
       '<button class="btn btn-sm slot-btn"' + btnDisabled +
         ' style="margin-top:10px;background:var(--orange);color:#fff;' + (spinning ? 'opacity:0.45;' : '') + '"' +
         ' onclick="' + btnAction + '">' + btnLabel + '</button>' +
+      (allDone ? '' : '<button class="btn btn-secondary btn-sm reveal-remaining" onclick="skipAttrLottery()"' + btnDisabled + '>一次揭晓剩余属性</button>') +
     '</div></div>';
   var log = '';
   (STATE._lotteryOrder || []).forEach(function(attrKey, i) {
@@ -1206,7 +1222,12 @@ function drawLotteryAttr() {
 }
 
 function skipAttrLottery() {
-  drawLotteryAttr();
+  if (STATE.buildPhase !== 'lottery' || STATE._lotterySpinning) return;
+  // 沿用开始抽取时已确定的顺序，快进不会多消耗随机数。
+  for (var i = 0; i < STATE._lotteryOrder.length; i++) applyLotteryAt(i);
+  STATE._lotteryIndex = STATE._lotteryOrder.length - 1;
+  renderBuildUI();
+  renderLotteryPanel();
 }
 
 function finishAttrLottery() {
@@ -2639,6 +2660,7 @@ function getConferenceSorted(conf) {
 // ==================== 6. 赛季模拟（新引擎）====================
 function startSeason() {
   showScreen('screen-season');
+  window.scrollTo(0,0);
   clearLineupCache();
   var currentStarterStatus = STATE.careerTeam && STATE.finalOVR ? !!calcTeamLineup(STATE.careerTeam).isUserStarter : true;
   if (STATE.career && STATE.career.flags && STATE.career.flags.startBench) currentStarterStatus = false;
@@ -2705,13 +2727,23 @@ function startSeason() {
 
 function skipUserGamePack(opponent, isPlayoff, seedBonus, probMultiplier, attrs, extra) {
   extra = extra || {};
+  // 玩家选择快进时，结算同一套回合，只省略动画与播报展示。
+  if (window.PP_LIVE && typeof PP_LIVE.run === 'function') {
+    var pack = PP_LIVE.run(STATE.careerTeam, opponent, {
+      isPlayoff:!!isPlayoff, seedBonus:seedBonus || 0, probMultiplier:probMultiplier,
+      attrs:attrs, game:extra.game, teamAHome:extra.teamAHome, fatigueA:extra.fatigueA,
+      national:extra.national
+    });
+    pack.result.liveSim = false;
+    return {result:pack.result, stats:pack.stats, live:null};
+  }
   var teamAHome = extra.teamAHome;
   var fatigueA = extra.fatigueA;
   var schedule = STATE.season && STATE.season.schedule || [];
   var gameIdx = schedule.findIndex(function (g) { return !g.simulated; });
   if (teamAHome == null) teamAHome = gameIdx >= 0 ? !!schedule[gameIdx].home : true;
   if (fatigueA == null) {
-    fatigueA = gameIdx > 0 && schedule[gameIdx - 1] && schedule[gameIdx - 1].isB2B ? 1 : 0;
+    fatigueA = !isPlayoff && isBackToBack(schedule, gameIdx) ? 1 : 0;
     if (fatigueA && typeof getStaminaAttr === 'function') {
       fatigueA *= Math.max(0.46, 1 - Math.min(12, getStaminaAttr()) * 0.045);
     }
@@ -2733,14 +2765,33 @@ function skipUserGamePack(opponent, isPlayoff, seedBonus, probMultiplier, attrs,
 
 function liveOrSkipUserPack(opponent, options, onPack) {
   options = options || {};
+  var rotation;
+  function captureRotation() {
+    if (options.isPlayoff || rotation) return;
+    rotation = {
+      starter: !!STATE.season.isUserStarter && !STATE.career?.flags?.startBench,
+      plan: Math.round(getPlayerRotationPlan(options.attrs || STATE.attrs,STATE.position,false))
+    };
+  }
+  var deliver = function(pack) {
+    if (rotation && pack?.result) pack.result.rotation = rotation;
+    onPack(pack);
+  };
+  var matchSeason = STATE.season;
   var runSkip = function () {
-    onPack(skipUserGamePack(opponent, options.isPlayoff, options.seedBonus, options.probMultiplier, options.attrs, {
+    if (STATE.season !== matchSeason) return;
+    if (homepageExitPromise) return homepageExitPromise.then(runSkip);
+    captureRotation();
+    deliver(skipUserGamePack(opponent, options.isPlayoff, options.seedBonus, options.probMultiplier, options.attrs, {
       teamAHome: options.teamAHome,
-      fatigueA: options.fatigueA
+      fatigueA: options.fatigueA, game:options.game, national:options.national
     }));
   };
   var runWatch = function () {
+    if (STATE.season !== matchSeason) return;
+    if (homepageExitPromise) return homepageExitPromise.then(runWatch);
     if (!window.PP_LIVE || typeof PP_LIVE.playTheaterWatch !== 'function') { runSkip(); return; }
+    captureRotation();
     PP_LIVE.playTheaterWatch({
       teamA: STATE.careerTeam,
       teamB: opponent,
@@ -2757,7 +2808,7 @@ function liveOrSkipUserPack(opponent, options, onPack) {
       }
     }, function (pack) {
       if (!pack) { runSkip(); return; }
-      onPack(pack);
+      deliver(pack);
     });
   };
   var canPrompt = window.PP_LIVE && typeof PP_LIVE.promptChoice === 'function';
@@ -2870,12 +2921,25 @@ function finishRegularPlaybackStep() {
 function renderSeasonResultDot(entry, index) {
   var id = ' id="gdot-' + index + '"';
   if (!entry) return '<span class="dot dot-pending"' + id + '></span>';
-  if (entry.suspended) return '<span class="dot dot-x"' + id + ' title="G' + (index + 1) + ': 缺阵">✕</span>';
-  var result = entry.result || {};
-  var opponent = (entry.game && entry.game.opponent) || entry.opponent;
-  var score = result.scoreA != null ? ' ' + result.scoreA + '-' + result.scoreB : '';
-  return '<span class="dot ' + (result.won ? 'dot-w' : 'dot-l') + '"' + id + ' title="G' + (index + 1) + ': ' +
-    (entry.playedThroughInjury ? '带伤出战 ' : '') + (result.won ? '胜' : '负') + ' ' + getTeamName(opponent) + score + '"></span>';
+  var result = entry.result || {}, opponent = (entry.game && entry.game.opponent) || entry.opponent;
+  var note = entry.suspended ? '缺阵' : (entry.playedThroughInjury ? '带伤出战 ' : '') + (result.won ? '胜' : '负');
+  var label = '第 ' + (index + 1) + ' 场 · ' + note + ' · ' + getTeamName(opponent) +
+    (result.scoreA != null ? ' ' + result.scoreA + '-' + result.scoreB : '');
+  var tone = entry.suspended ? 'dot-x' : result.won ? 'dot-w' : 'dot-l';
+  return '<button type="button" class="dot ' + tone + '"' + id + ' aria-label="' + escapeCareerArchiveHtml(label) +
+    '" title="' + escapeCareerArchiveHtml(label) + '" onclick="openSeasonGame(' + index + ')">' + (entry.suspended ? '×' : '') + '</button>';
+}
+
+function openSeasonGame(index) {
+  const season = STATE.season, game = season.schedule[index];
+  if (!game?.simulated || document.getElementById('season-game-review')) return;
+  if (!season.simulationPaused && season.schedule.some(g => !g.simulated)) pauseSeasonSimulation();
+  showGamePopup(game.day,index);
+}
+
+function refreshPlayedDot(index) {
+  const dot = document.getElementById('gdot-' + index);
+  if (dot) dot.outerHTML = renderSeasonResultDot(STATE.season.games[index],index);
 }
 
 // 点阵按赛程的绝对场次编号：读档或重新进入赛季页后，已打的胜负会保留在原位置。
@@ -2888,9 +2952,9 @@ function renderRegularSeasonDots() {
   season.schedule.forEach(function(game, index) {
     var entry = game.simulated ? (played[index] || { result: game.result, game: game }) : null;
     dots += renderSeasonResultDot(entry, index);
-    if ((index + 1) % 14 === 0) dots += '<br>';
   });
-  grid.innerHTML = dots;
+  grid.classList.add('season-review-grid');
+  grid.innerHTML = '<small>点击已赛场次查看比赛记录</small>' + dots;
 }
 
 // ★ 逐场模拟全部 82 场常规赛，点逐个出现
@@ -2918,7 +2982,7 @@ function quickSimAllGames() {
   var gi = 0;
   function simNextWithDelay() {
     if (regularSeasonRun !== run || STATE.season !== run.season) return;
-    if (STATE.season.simulationPaused && gi < games.length) { run.waiting = true; refreshSeasonSimulationControls(); return; }
+    if (homepageExitPromise || (STATE.season.simulationPaused && gi < games.length)) { run.waiting = true; refreshSeasonSimulationControls(); return; }
     run.waiting = false;
     if (window.PP_CAREER_EVENTS && PP_CAREER_EVENTS.pauseForCoach(simNextWithDelay)) return;
     if (gi >= games.length) {
@@ -3036,7 +3100,7 @@ function quickSimAllGames() {
             ev.injuryGamesLeft--;
             if (ev.injuryGamesLeft === 0) ev.injuryReturnNextGame = true;
           }
-          var skipResult = simulateGameNew(STATE.careerTeam, g.opponent);
+          var skipResult = simulateGameNew(STATE.careerTeam, g.opponent, 0, null, {userOut:true, teamAHome:g.home});
           g.simulated = true;
           g.result = skipResult;
           if (skipResult.won) STATE.season.wins++; else STATE.season.losses++;
@@ -3046,18 +3110,11 @@ function quickSimAllGames() {
           if (oppS2) { if (skipResult.won) oppS2.losses++; else oppS2.wins++; updateStreak(g.opponent, !skipResult.won); }
           updateStreak(STATE.careerTeam, skipResult.won);
           recordUserMatchupBox(skipResult, g.opponent);
-          STATE.season.games.push({ result: skipResult, stats: null, game: g, suspended: true });
+          STATE.season.games.push({ result: skipResult, stats: null, game: g, suspended: true, skipReason:skipReason });
           if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.settleGame(PP_CAREER_EVENTS.matchKey(g.opponent, { game:g }), null, skipResult, {});
           simDayLeagueGames(g.day);
           refreshPulseBoard();
-          var dotEl2 = document.getElementById('gdot-' + (playedBefore + gi));
-          if (dotEl2) {
-            dotEl2.className = 'dot dot-x';
-            dotEl2.textContent = '✕';
-            dotEl2.style.animation = 'popIn .3s ease';
-            var label = skipReason === 'suspension' ? '禁赛' : '伤病';
-            dotEl2.title = 'G' + (playedBefore + gi + 1) + ': ' + label + ' - ' + (skipReason === 'suspension' ? (ev.suspensionReason || '联盟处罚') : (ev.injuryReason || '伤病休战'));
-          }
+          refreshPlayedDot(playedBefore + gi);
           var skipIcon = skipReason === 'suspension' ? ' 🔇' : ' 🏥';
           document.getElementById('simRecord').innerHTML = '<span class="sh-wins">' + STATE.season.wins + '</span><span class="sh-dash">-</span><span class="sh-losses">' + STATE.season.losses + '</span><div class="sh-pct">' + (STATE.season.wins + STATE.season.losses > 0 ? (STATE.season.wins / (STATE.season.wins + STATE.season.losses) * 100).toFixed(1) + '%' : '—') + '</div>';
           document.getElementById('simStatus').textContent = '模拟中 ' + (playedBefore + gi + 1) + '/' + totalGames + skipIcon;
@@ -3087,7 +3144,7 @@ function quickSimAllGames() {
           if (oppH) { if (hurtResult.won) oppH.losses++; else oppH.wins++; updateStreak(g.opponent, !hurtResult.won); }
           updateStreak(STATE.careerTeam, hurtResult.won);
           recordUserMatchupBox(hurtResult, g.opponent);
-          var hurtStats = scaleHurtStats(generatePlayerStatsNew(buildHurtAttrs(STATE.attrs, severity), hurtResult, false), severity);
+          var hurtStats = generatePlayerStatsNew(buildHurtAttrs(STATE.attrs, severity), hurtResult, false, severity);
           var psH = STATE.season.playerStats;
           psH.pts += hurtStats.pts; psH.reb += hurtStats.reb; psH.ast += hurtStats.ast;
           psH.stl += hurtStats.stl; psH.blk += hurtStats.blk; psH.tov += hurtStats.tov;
@@ -3101,12 +3158,7 @@ function quickSimAllGames() {
           var worsenText = maybeWorsenInjuryAfterPlaying(ev, severity);
           simDayLeagueGames(g.day);
           refreshPulseBoard();
-          var dotH = document.getElementById('gdot-' + (playedBefore + gi));
-          if (dotH) {
-            dotH.className = 'dot ' + (hurtResult.won ? 'dot-w' : 'dot-l');
-            dotH.style.animation = 'popIn .3s ease';
-            dotH.title = 'G' + (playedBefore + gi + 1) + ': 带伤出战 ' + (hurtResult.won ? '胜' : '负') + ' ' + getTeamName(g.opponent) + (worsenText ? ' · 伤情加重' : '');
-          }
+          refreshPlayedDot(playedBefore + gi);
           document.getElementById('simRecord').innerHTML = '<span class="sh-wins">' + STATE.season.wins + '</span><span class="sh-dash">-</span><span class="sh-losses">' + STATE.season.losses + '</span><div class="sh-pct">' + (STATE.season.wins + STATE.season.losses > 0 ? (STATE.season.wins / (STATE.season.wins + STATE.season.losses) * 100).toFixed(1) + '%' : '—') + '</div>';
           document.getElementById('simStatus').textContent = '模拟中 ' + (playedBefore + gi + 1) + '/' + totalGames + ' 🏥 带伤';
           var infoH = document.getElementById('simInfo');
@@ -3176,13 +3228,7 @@ function quickSimAllGames() {
           tickInjuryReturnWindow(branchEv);
         }
 
-        var dotEl = document.getElementById('gdot-' + (playedBefore + gi));
-        if (dotEl) {
-          dotEl.className = 'dot ' + (result.won ? 'dot-w' : 'dot-l');
-          dotEl.style.animation = 'popIn .3s ease';
-          dotEl.title = 'G' + (playedBefore + gi + 1) + ': ' + (result.won ? '胜' : '负') + ' ' + getTeamName(g.opponent) + ' ' + (result.scoreA || '') + '-' + (result.scoreB || '');
-        }
-
+        refreshPlayedDot(playedBefore + gi);
         document.getElementById('simRecord').innerHTML = '<span class="sh-wins">' + STATE.season.wins + '</span><span class="sh-dash">-</span><span class="sh-losses">' + STATE.season.losses + '</span><div class="sh-pct">' + (STATE.season.wins + STATE.season.losses > 0 ? (STATE.season.wins / (STATE.season.wins + STATE.season.losses) * 100).toFixed(1) + '%' : '—') + '</div>';
         document.getElementById('simStatus').textContent = '模拟中 ' + (playedBefore + gi + 1) + '/' + totalGames;
 
@@ -3256,8 +3302,8 @@ function reconcileStandings() {
     var opp = g.game.opponent;
     if (g.result.won) { if (st[myTeam]) st[myTeam].wins++; if (st[opp]) st[opp].losses++; }
     else { if (st[myTeam]) st[myTeam].losses++; if (st[opp]) st[opp].wins++; }
-    recordTeamBox(myTeam, g.result.scoreA, g.result.scoreB, g.result.pace);
-    recordTeamBox(opp, g.result.scoreB, g.result.scoreA, g.result.pace);
+    recordTeamBox(myTeam, g.result.scoreA, g.result.scoreB, g.result.possessions || g.result.pace);
+    recordTeamBox(opp, g.result.scoreB, g.result.scoreA, g.result.possessions || g.result.pace);
   }
   var leagueGames = STATE.season._leagueGameLog || [];
   for (var j = 0; j < leagueGames.length; j++) {
@@ -3368,16 +3414,15 @@ function getPlayerEnterYear(p) {
   return (p && p._enterYear) || y;
 }
 
-function findPlayerByIdentity(nameEN, nameCN) {
-  for (var _ft = 0; _ft < NBA2K_TEAMS.length; _ft++) {
-    var roster = (NBA2K_DATA && NBA2K_DATA[NBA2K_TEAMS[_ft]]) || [];
-    for (var _fp = 0; _fp < roster.length; _fp++) {
-      var p = roster[_fp];
-      if (nameEN && p.name === nameEN) return p;
-      if (nameCN && p.cname === nameCN) return p;
-    }
+function findPlayerByIdentity(nameEN, nameCN, team, key) {
+  const candidates = (team && NBA2K_DATA[team] ? [team] : NBA2K_TEAMS).flatMap(t => NBA2K_DATA[t] || []);
+  if (key && window.PERFECT_PLAYER_AWARD_ENGINE) {
+    const exact = candidates.filter(p => PERFECT_PLAYER_AWARD_ENGINE.candidateKey(p) === key);
+    if (exact.length === 1) return exact[0];
+    if (key.startsWith('id:')) return null;
   }
-  return null;
+  const found = candidates.filter(p => nameEN ? (p.nameEN === nameEN || p.name === nameEN) : nameCN && p.cname === nameCN);
+  return found.length === 1 ? found[0] : null;
 }
 
 function pickLeagueDPOY() {
@@ -3428,7 +3473,7 @@ function updateAwardStreaks() {
   var winnerByAct = {};
   (STATE.season.awards || []).forEach(function(a) {
     if (!a || !a.act || acts.indexOf(a.act) < 0) return;
-    winnerByAct[a.act] = a.isUser ? userObj : findPlayerByIdentity(a.winnerEN || '', a.winner || '');
+    winnerByAct[a.act] = a.isUser ? userObj : findPlayerByIdentity(a.winnerEN || '', a.winner || '', a.team, a.winnerKey);
     if (a.userRank) recordUserRank(a.act, a.userRank);
   });
   function nextStreak(player, act) {
@@ -4055,18 +4100,6 @@ function renderDotGrid() {
   else if (seed <= 10) actionBtn = '<button class="btn btn-gold btn-sm" onclick="renderPlayoffs()" style="margin-top:6px;">🔥 附加赛（' + seed + '号种子）</button>';
   else actionBtn = '<button class="btn btn-secondary btn-sm" onclick="showSeasonResults()" style="margin-top:6px;">📊 查看赛季总结</button>';
 
-  var dotsHtml = '';
-  if (rec.games && rec.games.length > 0) {
-    rec.games.forEach(function(g, i) {
-      if (g.suspended) {
-        dotsHtml += '<span class="dot dot-x" title="G' + (i + 1) + ': 禁赛">✕</span>';
-      } else {
-        dotsHtml += '<span class="dot ' + (g.result.won ? 'dot-w' : 'dot-l') + '" title="G' + (i + 1) + ': ' + (g.result.won ? '胜' : '负') + ' ' + getTeamName(g.game.opponent) + ' ' + (g.result.scoreA || '') + '-' + (g.result.scoreB || '') + '"></span>';
-      }
-      if ((i + 1) % 14 === 0) dotsHtml += '<br>';
-    });
-  }
-
   // 清空旧内容
   clearSimSeasonFooter();
   html('season-controls').innerHTML = '';
@@ -4084,9 +4117,10 @@ function renderDotGrid() {
       '<span>' + (function(){ var ps=STATE.season.playerStats,g=ps.games||1; return '场均 ' + Math.round(ps.pts/g*10)/10 + '分 ' + Math.round(ps.reb/g*10)/10 + '板 ' + Math.round(ps.ast/g*10)/10 + '助'; })() + '</span>' +
     '</div>' +
     renderEventStatus() +
-    '<div class="dot-grid" id="simDotGrid">' + dotsHtml + '</div>' +
+    '<div class="dot-grid" id="simDotGrid"></div>' +
     '<div style="text-align:center;padding:0 12px 16px;">' + actionBtn + '</div>';
   try { ensurePulseBoard(); refreshPulseBoard(true); } catch (e) { console.error('[Pulse]', e); }
+  renderRegularSeasonDots();
   } catch(e) { console.error('[Grid] renderDotGrid 异常:', e); }
 }
 
@@ -4112,8 +4146,8 @@ function recordTeamBox(team, pts, oppPts, pace) {
 
 function recordUserMatchupBox(result, opponent) {
   if (!result) return;
-  recordTeamBox(STATE.careerTeam, result.scoreA, result.scoreB, result.pace);
-  recordTeamBox(opponent, result.scoreB, result.scoreA, result.pace);
+  recordTeamBox(STATE.careerTeam, result.scoreA, result.scoreB, result.possessions || result.pace);
+  recordTeamBox(opponent, result.scoreB, result.scoreA, result.possessions || result.pace);
 }
 
 function teamEff(s) {
@@ -4447,12 +4481,12 @@ function simDayLeagueGames(day) {
         standings[g.away].wins++; standings[g.home].losses++;
         updateStreak(g.away, true); updateStreak(g.home, false);
       }
-      recordTeamBox(g.home, leagueResult.scoreA, leagueResult.scoreB, leagueResult.pace);
-      recordTeamBox(g.away, leagueResult.scoreB, leagueResult.scoreA, leagueResult.pace);
+      recordTeamBox(g.home, leagueResult.scoreA, leagueResult.scoreB, leagueResult.possessions || leagueResult.pace);
+      recordTeamBox(g.away, leagueResult.scoreB, leagueResult.scoreA, leagueResult.possessions || leagueResult.pace);
       if (STATE.season._leagueGameLog) {
         STATE.season._leagueGameLog.push({
           home: g.home, away: g.away, won: !!leagueResult.won,
-          scoreA: leagueResult.scoreA, scoreB: leagueResult.scoreB, pace: leagueResult.pace
+          scoreA: leagueResult.scoreA, scoreB: leagueResult.scoreB, pace: leagueResult.possessions || leagueResult.pace
         });
       }
     });
@@ -4480,7 +4514,7 @@ function getPositionDisplay(posStr) {
 }
 
 /** 按位置计算球队首发+轮换（用户参与规划；未首发则第六人） */
-function calcTeamLineup(team) {
+function calcTeamLineup(team, userOut) {
   const allPlayers = (NBA2K_DATA[team] || []).slice();
   let userPlayer = null;
   var careerEffects = team === STATE.careerTeam && typeof getCareerProfileEffects === 'function'
@@ -4492,6 +4526,7 @@ function calcTeamLineup(team) {
   var lineupCacheKey = [
     team,
     rosterSig,
+    userOut ? 'out' : 'active',
     STATE.careerTeam || '',
     STATE.position || '',
     STATE.finalOVR || '',
@@ -4503,7 +4538,7 @@ function calcTeamLineup(team) {
   if (STATE._lineupCache[lineupCacheKey]) return STATE._lineupCache[lineupCacheKey];
   
   // 如果是你的球队，把你加入阵容
-  if (team === STATE.careerTeam && STATE.finalOVR) {
+  if (!userOut && team === STATE.careerTeam && STATE.finalOVR) {
     const playoffDebuff = 0;
     var _displayName = getHupuDisplayName();
     userPlayer = {
@@ -4568,6 +4603,17 @@ function calcTeamLineup(team) {
     }
   });
   
+  // 阵容缺位时选邻位代打，保留球员原始位置。
+  POS_ORDER.forEach(function(pos, slot) {
+    if (starters[pos]) return;
+    function distance(p) {
+      return Math.min(...getPlayerPositions(p.pos).map(k => Math.abs(POS_ORDER.indexOf(k) - slot)), 5);
+    }
+    var fill = rankedPlayers.filter(p => !assigned.has(p.idx)).sort((a,b) =>
+      distance(a.player) - distance(b.player) || b.ovr - a.ovr)[0];
+    if (fill) { starters[pos] = fill.player; assigned.add(fill.idx); }
+  });
+
   // 替补：剩余球员按OVR排序（12 人大名单 = 5 首发 + 7 替补，超出部分不进轮换）
   let bench = allPlayers
     .map((p, i) => ({ player: p, idx: i }))
@@ -4581,6 +4627,7 @@ function calcTeamLineup(team) {
   if (userPlayer && !isUserStarter) {
     bench = bench.filter(function(p) { return p !== userPlayer; });
     bench.unshift(userPlayer);
+    bench = bench.slice(0, 7);
   }
   
   var result = { starters, bench, allPlayers, isUserStarter };
@@ -4604,8 +4651,8 @@ function syncUserStarterStatus() {
 }
 
 /** 按真实轮换分钟计算球队实力（首发5人 + 5名替补，共240分钟）。 */
-function calcTeamPowerWithPlayer(team) {
-  const lineup = calcTeamLineup(team);
+function calcTeamPowerWithPlayer(team, userOut) {
+  const lineup = calcTeamLineup(team, userOut);
   const cfg = SIM_CONFIG.TEAM_POWER;
   // “领袖气质”只抬升我的队友，不重复强化玩家本人。
   const legacyTeammateBoost = (typeof PP_FX !== 'undefined' && PP_FX && typeof PP_FX.getLegacyTeamBoost === 'function')
@@ -4613,7 +4660,7 @@ function calcTeamPowerWithPlayer(team) {
     : 0;
   
   const starters = Object.values(lineup.starters).sort(function(a, b) { return (parseInt(b.ovr) || 50) - (parseInt(a.ovr) || 50); });
-  const bench = lineup.bench.slice().sort(function(a, b) { return (parseInt(b.ovr) || 50) - (parseInt(a.ovr) || 50); }).slice(0, 5);
+  const bench = lineup.bench.slice(0, 5);
   const roster = starters.concat(bench);
   
   if (roster.length === 0) return { offense: 50, defense: 50, athletic: 50, clutch: 50, depth: 50 };
@@ -4697,12 +4744,12 @@ function getCareerTeamGameModifiers(team, opponent) {
   };
 }
 
-function getSimulationPowerBaseline() {
-  var key = [STATE.careerTeam || '', STATE.finalOVR || 0, STATE.career && STATE.career.seasonCount || 0, STATE.careerTeam ? JSON.stringify(STATE.attrs || {}) : ''].join('|');
+function getSimulationPowerBaseline(userOut) {
+  var key = [!!userOut, STATE.careerTeam || '', STATE.finalOVR || 0, STATE.career && STATE.career.seasonCount || 0, STATE.careerTeam ? JSON.stringify(STATE.attrs || {}) : ''].join('|');
   if (STATE._simPowerBaseline && STATE._simPowerBaseline.key === key) return STATE._simPowerBaseline;
   var total = { offense:0, defense:0, athletic:0, depth:0 };
   NBA2K_TEAMS.forEach(function(team) {
-    var power = calcTeamPowerWithPlayer(team);
+    var power = calcTeamPowerWithPlayer(team, userOut);
     total.offense += Number(power.offense) || 0;
     total.defense += Number(power.defense) || 0;
     total.athletic += Number(power.athletic) || 0;
@@ -4713,21 +4760,43 @@ function getSimulationPowerBaseline() {
   return STATE._simPowerBaseline;
 }
 
+// 历史球队场均锚点见 README。中间年份线性过渡，现代及未来沿用估算环境。
+function getSeasonEnvironment() {
+  var year = getSeasonStartYear(((STATE.career && STATE.career.seasonCount) || 0) + 1);
+  // 年份、回合、场均分、出手、三分出手、罚球、罚球命中率、篮板、助攻、抢断、失误。
+  var anchors = [
+    [2003,90.1,93.4,79.8,14.9,24.2,.752,42.2,21.3,7.9,15.0],
+    [2010,92.1,99.6,81.2,18.0,24.4,.763,41.4,21.5,7.3,14.3],
+    [2016,97.0,105.6,85.4,27.0,23.1,.772,43.5,22.6,7.7,14.0],
+    [2025,99.4,115.6,89.0,35.2,22.5,.790,43.8,26.7,8.4,14.5]
+  ];
+  var a = anchors[0], b = anchors[1];
+  for (var i = 2; i < anchors.length && year > b[0]; i++) { a = b; b = anchors[i]; }
+  var t = Math.min(1, Math.max(0, (year - a[0]) / (b[0] - a[0])));
+  var v = a.map(function(x,k) { return x + (b[k]-x) * t; });
+  return {
+    pace:v[1], points:v[2], fga:v[3], threeRate:v[4]/v[3], fta:v[5], ftPct:v[6],
+    reb:v[7], ast:v[8], stl:v[9], tov:v[10],
+    // 每场一支球队享有主场加成，赛季均值还包含加时得分。
+    efficiency:(v[2] - 0.3) / v[1] - 0.009
+  };
+}
+
 /** 与 82 胜模式一致：轮换实力决定攻防效率，比赛结果由真实生成的比分决定。 */
 function simulate82StyleMatchup(teamA, teamB, options) {
   options = options || {};
-  var powerA = calcTeamPowerWithPlayer(teamA);
-  var powerB = calcTeamPowerWithPlayer(teamB);
+  var powerA = calcTeamPowerWithPlayer(teamA, options.userOut);
+  var powerB = calcTeamPowerWithPlayer(teamB, options.userOut);
   // 教练体系由 V4 扩展层提供；旧档或扩展未加载时严格回退均衡值。
   var systemA = typeof getTeamSystemEffects === 'function' ? getTeamSystemEffects(teamA) : { offense:0, defense:0, pace:0, three:0 };
   var systemB = typeof getTeamSystemEffects === 'function' ? getTeamSystemEffects(teamB) : { offense:0, defense:0, pace:0, three:0 };
-  var baseline = getSimulationPowerBaseline();
-  var modA = options.neutralState ? { offense:0, defense:0, variance:0 } : getCareerTeamGameModifiers(teamA, teamB);
-  var modB = options.neutralState ? { offense:0, defense:0, variance:0 } : getCareerTeamGameModifiers(teamB, teamA);
+  var baseline = getSimulationPowerBaseline(options.userOut);
+  var modA = options.neutralState || options.userOut ? { offense:0, defense:0, variance:0 } : getCareerTeamGameModifiers(teamA, teamB);
+  var modB = options.neutralState || options.userOut ? { offense:0, defense:0, variance:0 } : getCareerTeamGameModifiers(teamB, teamA);
   var teamAHome = options.teamAHome !== false;
   var homeA = teamAHome ? 0.018 : 0;
   var homeB = teamAHome ? 0 : 0.018;
-  if (!options.neutralState) {
+  if (!options.userOut && !options.neutralState) {
     var homeFx = typeof getCareerProfileEffects === 'function' ? getCareerProfileEffects() : {};
     var fanHome = Number(homeFx.homeCourtBonus) || 0;
     if (teamA === STATE.careerTeam && teamAHome) homeA += fanHome;
@@ -4735,14 +4804,14 @@ function simulate82StyleMatchup(teamA, teamB, options) {
   }
   var fatigueA = Number(options.fatigueA) || 0;
   var fatigueB = Number(options.fatigueB) || 0;
-  if (fatigueA && teamA === STATE.careerTeam && typeof PP_SKILLS !== 'undefined' && PP_SKILLS.getEnduranceTrainingEffects) {
+  if (fatigueA && !options.userOut && teamA === STATE.careerTeam && typeof PP_SKILLS !== 'undefined' && PP_SKILLS.getEnduranceTrainingEffects) {
     fatigueA *= 1 - PP_SKILLS.getEnduranceTrainingEffects().fatigueReduction;
   }
   var averageAthletic = ((Number(powerA.athletic) || 60) + (Number(powerB.athletic) || 60)) / 2;
   var averageDepth = ((Number(powerA.depth) || 60) + (Number(powerB.depth) || 60)) / 2;
-  // 2025-26联盟基线：99.4回合、115.7进攻效率。
-  var pace = Math.max(90, Math.min(109, Math.round(99.4 + (averageAthletic - baseline.athletic) * 0.08 + (averageDepth - baseline.depth) * 0.02 + ((Number(systemA.pace) || 0) + (Number(systemB.pace) || 0)) * 0.5 + simGaussian(0, 2.8))));
-  if (!options.neutralState && (teamA === STATE.careerTeam || teamB === STATE.careerTeam) && typeof getStyleSkillMu === 'function') {
+  var era = getSeasonEnvironment();
+  var pace = Math.max(80, Math.min(112, Math.round(era.pace + (averageAthletic - baseline.athletic) * 0.08 + (averageDepth - baseline.depth) * 0.02 + ((Number(systemA.pace) || 0) + (Number(systemB.pace) || 0)) * 0.5 + simGaussian(0, 2.8))));
+  if (!options.userOut && !options.neutralState && (teamA === STATE.careerTeam || teamB === STATE.careerTeam) && typeof getStyleSkillMu === 'function') {
     var tempoMu = getStyleSkillMu('tempo_master');
     var breakMu = getStyleSkillMu('fast_break');
     var postMu = getStyleSkillMu('post_bully');
@@ -4750,7 +4819,7 @@ function simulate82StyleMatchup(teamA, teamB, options) {
     if (tempoMu > 1) paceAdj += (tempoMu - 1) * 8;
     if (breakMu > 1) paceAdj += (breakMu - 1) * 10;
     if (postMu > 1) paceAdj -= (postMu - 1) * 8;
-    if (paceAdj) pace = Math.max(90, Math.min(109, Math.round(pace + paceAdj)));
+    if (paceAdj) pace = Math.max(80, Math.min(112, Math.round(pace + paceAdj)));
   }
   var edgeA = ((powerA.offense - baseline.offense) + modA.offense + (Number(systemA.offense) || 0)) - ((powerB.defense - baseline.defense) + modB.defense + (Number(systemB.defense) || 0));
   var edgeB = ((powerB.offense - baseline.offense) + modB.offense + (Number(systemB.offense) || 0)) - ((powerA.defense - baseline.defense) + modA.defense + (Number(systemA.defense) || 0));
@@ -4760,17 +4829,16 @@ function simulate82StyleMatchup(teamA, teamB, options) {
   var depthEdge = ((Number(powerA.depth) || 60) - (Number(powerB.depth) || 60)) * (options.isPlayoff ? 0.00115 : 0.00075);
   var seedPts = (Number(options.seedBonus) || 0) * 0.65;
   var injuryPts = options.probMultiplier == null ? 0 : (Number(options.probMultiplier) - 1) * 28;
-  // 中立场基准1.154；计入每场一个主队的优势后，联盟均值约115.6分。
-  var efficiencyA = 1.154 + edgeA * 0.0034 * playoffFactor + depthEdge + homeA - fatigueA * 0.012 + seedPts / pace + injuryPts / pace + (Number(systemA.three) || 0);
-  var efficiencyB = 1.154 + edgeB * 0.0034 * playoffFactor - depthEdge + homeB - fatigueB * 0.012 - seedPts / pace + (Number(systemB.three) || 0);
-  efficiencyA = Math.max(0.91, Math.min(1.36, efficiencyA));
-  efficiencyB = Math.max(0.91, Math.min(1.36, efficiencyB));
+  var efficiencyA = era.efficiency + edgeA * 0.0034 * playoffFactor + depthEdge + homeA - fatigueA * 0.012 + seedPts / pace + injuryPts / pace + (Number(systemA.three) || 0);
+  var efficiencyB = era.efficiency + edgeB * 0.0034 * playoffFactor - depthEdge + homeB - fatigueB * 0.012 - seedPts / pace + (Number(systemB.three) || 0);
+  efficiencyA = Math.max(0.79, Math.min(1.36, efficiencyA));
+  efficiencyB = Math.max(0.79, Math.min(1.36, efficiencyB));
   // 每场得分波动：σ≈9.5（旧版 6.4 导致分差过窄、1 分惜败与"绝杀"标签泛滥）。
   var varianceBase = options.isPlayoff ? 8.3 : 9.5;
   var varianceA = Math.max(6.5, Math.min(13, varianceBase + modA.variance));
   var varianceB = Math.max(6.5, Math.min(13, varianceBase + modB.variance));
-  var regulationA = Math.max(80, Math.min(155, Math.round(pace * efficiencyA + simGaussian(0, varianceA))));
-  var regulationB = Math.max(80, Math.min(155, Math.round(pace * efficiencyB + simGaussian(0, varianceB))));
+  var regulationA = Math.max(58, Math.min(165, Math.round(pace * efficiencyA + simGaussian(0, varianceA))));
+  var regulationB = Math.max(58, Math.min(165, Math.round(pace * efficiencyB + simGaussian(0, varianceB))));
   var qScoresA = splitRegulationScore(regulationA);
   var qScoresB = splitRegulationScore(regulationB);
   var scoreA = regulationA;
@@ -4809,8 +4877,15 @@ function simulate82StyleMatchup(teamA, teamB, options) {
     teamA: { id:teamA, power: powerA }, teamB: { id:teamB, power: powerB },
     pace: pace, possPerQ: Math.round(pace / 4), expectedWinProb: expectedWinProb,
     home: teamAHome,
-    boxScore: options.includeBoxScore === false ? null : generateBoxScore(teamA, teamB, scoreA, scoreB)
+    possessions: pace * (48 + ot * 5) / 48,
+    boxScore: options.includeBoxScore === false ? null : generateBoxScore(teamA, teamB, scoreA, scoreB, ot, options.userOut, pace)
   };
+}
+
+function isBackToBack(schedule, index) {
+  if (index <= 0 || !schedule[index]) return false;
+  var prev = schedule[index - 1], game = schedule[index];
+  return game.day != null && prev.day != null ? Number(game.day) - Number(prev.day) === 1 : !!prev.isB2B;
 }
 
 function simulateGameNew(teamA, teamB, seedBonus, probMultiplier, simOptions) {
@@ -4818,13 +4893,13 @@ function simulateGameNew(teamA, teamB, seedBonus, probMultiplier, simOptions) {
   var schedule = STATE.season.schedule || [];
   var gameIdx = schedule.findIndex(function(g) { return !g.simulated; });
   var isHome = simOptions.teamAHome == null ? (gameIdx >= 0 ? !!schedule[gameIdx].home : true) : !!simOptions.teamAHome;
-  var isB2B = gameIdx > 0 && !!schedule[gameIdx - 1].isB2B;
+  var isB2B = !simOptions.isPlayoff && isBackToBack(schedule, gameIdx);
   var fatigue = isB2B ? 1 : 0;
-  if (fatigue && typeof getStaminaAttr === 'function') {
+  if (fatigue && !simOptions.userOut && typeof getStaminaAttr === 'function') {
     // 续航越高背靠背损耗越低：12 点续航可把背靠背惩罚压到约 4 成。
     fatigue *= Math.max(0.42, 1 - Math.min(12, getStaminaAttr()) * 0.05);
   }
-  if (fatigue && typeof getStyleSkillMu === 'function') {
+  if (fatigue && !simOptions.userOut && typeof getStyleSkillMu === 'function') {
     var ironMu = getStyleSkillMu('iron_man');
     if (ironMu > 1) fatigue *= Math.max(0.35, 1 - (ironMu - 1) * 3.5);
   }
@@ -4833,6 +4908,7 @@ function simulateGameNew(teamA, teamB, seedBonus, probMultiplier, simOptions) {
     fatigueA: fatigue,
     seedBonus: seedBonus || 0,
     probMultiplier: probMultiplier,
+    userOut: !!simOptions.userOut,
     isPlayoff: !!simOptions.isPlayoff
   });
 }
@@ -4850,7 +4926,7 @@ window.samplePerfectPlayerSimulation = function(teamA, teamB, games) {
   return { games:games, teamA:teamA, teamB:teamB, winRate:wins/games, avgA:pointsA/games, avgB:pointsB/games, minScore:minScore, maxScore:maxScore };
 };
 window.PERFECT_PLAYER_SIM_REPORT = {
-  engine:'2025-26-possession-and-role', resultFromScore:true, homeCourt:true, fatigue:true, careerState:true,
+  engine:'20261213-season-environment', resultFromScore:true, homeCourt:true, fatigue:true, careerState:true,
   attributeDrivenStats:true, rotationMinutes:true, opponentDefense:true,
   userPlayerScoringScale: typeof USER_PLAYER_SCORING_SCALE === 'number' ? USER_PLAYER_SCORING_SCALE : 0.85,
   leagueBaseline:{ pointsPerGame:115.6, pace:99.4, offensiveRating:115.7 }
@@ -4961,11 +5037,31 @@ function shotPriorityRating(player, pos) {
 }
 
 /** 生成两队全队数据：240分钟、球队总分与五项统计均受对应属性驱动。 */
-function generateBoxScore(teamA, teamB, totalA, totalB) {
+function constrainTeamTotals(box,teamA,teamB) {
+  const a = box[teamA], b = box[teamB];
+  if (!a || !b) return;
+  const sum = (rows,key) => rows.reduce((n,p) => n + p[key],0);
+  function limit(rows, key, upper) {
+    if (sum(rows,key) <= upper) return;
+    const adjusted = allocateIntegerTotal(upper,rows.map(p => p[key]));
+    rows.forEach((p,i) => { p[key] = adjusted[i]; });
+  }
+  const all = a.concat(b);
+  limit(a,'stl',sum(b,'tov'));
+  limit(b,'stl',sum(a,'tov'));
+  limit(a,'ast',sum(a,'fgm'));
+  limit(b,'ast',sum(b,'fgm'));
+  limit(all,'reb',sum(all,'fga') - sum(all,'fgm') + sum(all,'fta') - sum(all,'ftm'));
+}
+
+function generateBoxScore(teamA, teamB, totalA, totalB, ot, userOut, pace) {
+  const era = getSeasonEnvironment();
+  const teamMinutes = 240 + 25 * (ot || 0);
+  const timeScale = teamMinutes / 240;
   function getLineupStats(team, totalPts) {
-    const lineup = calcTeamLineup(team);
+    const lineup = calcTeamLineup(team, userOut);
     const starters = Object.values(lineup.starters).sort(function(a, b) { return (parseInt(b.ovr)||50) - (parseInt(a.ovr)||50); });
-    const bench = lineup.bench.slice().sort(function(a, b) { return (parseInt(b.ovr)||50) - (parseInt(a.ovr)||50); }).slice(0, 5);
+    const bench = lineup.bench.slice(0, 5);
     const players = starters.concat(bench);
     if (players.length === 0) return [];
 
@@ -4973,7 +5069,7 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
     const minuteTargets = [38,36,34,31,28,23,19,14,9,8].slice(0, players.length);
     const minuteMinimums = players.map(function(p, i) { return i < starters.length ? 24 : 4; });
     const minuteWeights = minuteTargets.map(function(target, i) { return Math.max(0.1, target - minuteMinimums[i]); });
-    const minutes = allocateIntegerTotal(240, minuteWeights, minuteMinimums);
+    const minutes = allocateIntegerTotal(teamMinutes, minuteWeights, minuteMinimums);
     const profiles = players.map(function(player, i) {
       var pos = getSimPrimaryPosition(player);
       var offense = (parseInt(player.threePT)||50) * 0.24 + (parseInt(player.MID)||50) * 0.18 +
@@ -4985,7 +5081,7 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
 
     // 对位攻防（差值制）：我的防守 vs 对位人进攻能力——
     // 防守明显强于对方进攻 → 压制其出手/得分；防守弱于对方进攻 → 对方得到有限加成。
-    if (typeof STATE !== 'undefined' && STATE && STATE.careerTeam && team !== STATE.careerTeam && STATE.position && STATE.attrs) {
+    if (!userOut && typeof STATE !== 'undefined' && STATE && STATE.careerTeam && team !== STATE.careerTeam && STATE.position && STATE.attrs) {
       var userDefAttr = (parseInt(STATE.attrs.PDEF)||50) * 0.7 + (parseInt(STATE.attrs.IDEF)||50) * 0.2 + (parseInt(STATE.attrs.ATH)||50) * 0.1;
       var userDef01 = simSkill01(userDefAttr);
       if (typeof getStyleSkillMu === 'function') {
@@ -5015,7 +5111,9 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
       else if (heatRoll > 0.96) form = Math.max(0.68, form - 0.18);
       profile.gameForm = form;
     });
-    var teamFga = Math.max(82, Math.min(105, Math.round(89 + (totalPts - 112) * 0.22 + simGaussian(0, 2.8))));
+    var paceScale = (pace || era.pace) / era.pace;
+    // 回合数决定出手规模，同样的出手量也能因手感不同得到不同的比分。
+    var teamFga = Math.max(60, Math.round(era.fga * paceScale * timeScale + simGaussian(0, 3.3)));
     var shotWeights = profiles.map(function(profile) {
       // 核心明显高于轮换球员，但不给任何位置固定球权；当家 1.38，第 10 人约 0.42。
       var role = [1.38, 1.28, 1.13, 1.00, 0.88][profile.hierarchyRank] ||
@@ -5030,10 +5128,11 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
     var teamThreeBias = typeof getTeamSystemEffects === 'function' ? (Number(getTeamSystemEffects(team).three) || 0) : 0;
     // 先生成真实命中，再以全队罚球做有限校准。个人得分始终由
     // 2PM/3PM/FTM 正向汇总，不再先分配 points 后倒推命中。
+    var avgThree = profiles.reduce(function(sum,p,i) { return sum + (Number(p.player.threePT) || 50) * attempts[i]; },0) / teamFga;
     var shootingLines = profiles.map(function(profile, i) {
       var player = profile.player;
       var fga = attempts[i];
-      var threeShare = Math.max(0.04, Math.min(0.68, 0.18 + ((parseInt(player.threePT)||50) - 60) * 0.008 + teamThreeBias));
+      var threeShare = Math.max(0.04, Math.min(0.68, era.threeRate + ((parseInt(player.threePT)||50) - avgThree) * 0.007 + teamThreeBias));
       var threeA = Math.min(fga, Math.max(0, Math.round(fga * threeShare)));
       var formPct = (profile.gameForm - 1) * 0.045;
       var threePct = Math.max(0.20, Math.min(0.48, 0.255 + simSkill01(player.threePT) * 0.155 + formPct));
@@ -5075,14 +5174,12 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
       else shootingLines[choice.index].twoM += add ? 1 : -1;
       return true;
     }
-    var minTeamMakes = Math.floor(teamFga * 0.40);
-    var maxTeamMakes = Math.ceil(teamFga * 0.53);
-    while (teamFgm() < minTeamMakes && adjustFieldGoal(true, null)) {}
-    while (teamFgm() > maxTeamMakes && adjustFieldGoal(false, null)) {}
-    var minTeamFtm = Math.min(8, Math.max(0, totalPts));
-    var maxTeamFtm = Math.min(34, Math.max(minTeamFtm, Math.round(totalPts * 0.28)));
-    while (teamFieldPoints() > totalPts - minTeamFtm && adjustFieldGoal(false, teamFieldPoints() - (totalPts - minTeamFtm) >= 3)) {}
-    while (teamFieldPoints() < totalPts - maxTeamFtm && adjustFieldGoal(true, totalPts - maxTeamFtm - teamFieldPoints() >= 3)) {}
+    // 控制罚球范围，避免低得分年代的罚球被固定命中率下限挤掉。
+    var targetFtm = Math.round(era.fta * era.ftPct * timeScale + simGaussian(0, 4.2));
+    var minTeamFtm = Math.min(totalPts, Math.max(2, targetFtm - 2));
+    var maxTeamFtm = Math.min(totalPts, minTeamFtm + 4);
+    while (teamFieldPoints() > totalPts - minTeamFtm && adjustFieldGoal(false, false)) {}
+    while (teamFieldPoints() < totalPts - maxTeamFtm && adjustFieldGoal(true, false)) {}
     var teamFtm = Math.max(0, totalPts - teamFieldPoints());
     var ftWeights = profiles.map(function(profile, i) {
       var player = profile.player;
@@ -5090,16 +5187,16 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
       return Math.max(0.2, attempts[i]) * (0.25 + Math.pow(simSkill01(pressure), 1.35));
     });
     var freeThrowsMade = allocateIntegerTotal(teamFtm, ftWeights);
-    var teamFtMisses = Math.max(0, Math.round(teamFtm * 0.24 + simGaussian(0, 1.2)));
+    var teamFtMisses = Math.max(0, Math.round(teamFtm * (1 / era.ftPct - 1) + simGaussian(0, 1.2)));
     var freeThrowsMissed = allocateIntegerTotal(teamFtMisses, ftWeights);
     function minuteAverage(attr) {
-      return profiles.reduce(function(sum, profile) { return sum + (parseInt(profile.player[attr]) || 50) * profile.mins; }, 0) / 240;
+      return profiles.reduce(function(sum, profile) { return sum + (parseInt(profile.player[attr]) || 50) * profile.mins; }, 0) / teamMinutes;
     }
-    const teamRebounds = Math.max(34, Math.min(57, Math.round(43.8 + (minuteAverage('REB') - 70) * 0.12 + simGaussian(0, 3.0))));
-    const teamAssists = Math.max(15, Math.min(38, Math.round(26.7 + (minuteAverage('PAS') - 70) * 0.11 + (minuteAverage('HAN') - 70) * 0.04 + simGaussian(0, 2.7))));
-    const teamSteals = Math.max(3, Math.min(15, Math.round(8.4 + (minuteAverage('PDEF') - 70) * 0.05 + simGaussian(0, 1.7))));
+    const teamRebounds = Math.max(34, Math.min(57, Math.round(era.reb * timeScale + (minuteAverage('REB') - 70) * 0.12 + simGaussian(0, 3.0))));
+    const teamAssists = Math.max(0, Math.min(teamFgm(), Math.round(era.ast * timeScale + (minuteAverage('PAS') - 70) * 0.11 + (minuteAverage('HAN') - 70) * 0.04 + simGaussian(0, 2.7))));
+    const teamSteals = Math.max(3, Math.min(15, Math.round(era.stl * timeScale + (minuteAverage('PDEF') - 70) * 0.05 + simGaussian(0, 1.7))));
     const teamBlocks = Math.max(1, Math.min(12, Math.round(4.8 + (minuteAverage('BLK') - 65) * 0.055 + simGaussian(0, 1.4))));
-    const teamTurnovers = Math.max(7, Math.min(22, Math.round(14.5 - (minuteAverage('HAN') - 70) * 0.05 - (minuteAverage('PAS') - 70) * 0.025 + simGaussian(0, 2.2))));
+    const teamTurnovers = Math.max(7, Math.min(22, Math.round(era.tov * timeScale - (minuteAverage('HAN') - 70) * 0.05 - (minuteAverage('PAS') - 70) * 0.025 + simGaussian(0, 2.2))));
     const positionReb = { PG:0.62, SG:0.68, SF:0.82, PF:1.04, C:1.18 };
     const positionBlk = { PG:0.38, SG:0.50, SF:0.72, PF:1.00, C:1.18 };
     const rebounds = allocateIntegerTotal(teamRebounds, profiles.map(function(profile) {
@@ -5146,10 +5243,9 @@ function generateBoxScore(teamA, teamB, totalA, totalB) {
       };
     });
   }
-  return {
-    [teamA]: getLineupStats(teamA, totalA),
-    [teamB]: getLineupStats(teamB, totalB),
-  };
+  var box = { [teamA]:getLineupStats(teamA,totalA), [teamB]:getLineupStats(teamB,totalB) };
+  constrainTeamTotals(box,teamA,teamB);
+  return box;
 }
 
 /** 属性→效率系数：递减曲线
@@ -5301,7 +5397,7 @@ function normalizeScoringLineToPoints(stats, maxPoints) {
   var threeA = Math.max(0, Math.min(fga, Math.round(Number(stats.threeA) || 0)));
   var threeM = Math.max(0, Math.min(threeA, Math.round(Number(stats.threeM) || 0)));
   var fgm = Math.max(threeM, Math.min(fga, Math.round(Number(stats.fgm) || 0)));
-  var twoM = Math.max(0, fgm - threeM);
+  var twoM = Math.max(0, Math.min(fgm - threeM, fga - threeA));
   var ftm = Math.max(0, Math.round(Number(stats.ftm) || 0));
   var oldFta = Math.max(ftm, Math.round(Number(stats.fta) || 0));
   var oldPoints = threeM * 3 + twoM * 2 + ftm;
@@ -5348,6 +5444,8 @@ function syncUserStatsIntoBoxScore(gameResult, stats) {
     normalizeScoringLineToPoints(stats, teamPoints);
   }
   var otherPoints = allocateIntegerTotal(Math.max(0, teamPoints - stats.pts), otherRows.map(function(row) { return Math.max(1, row.pts || 0); }));
+  var remainingMinutes = 240 + 25 * (gameResult.ot || 0) - stats.mins;
+  var teammateMinutes = allocateIntegerTotal(remainingMinutes, otherRows.map(function(row) { return row.mins; }));
   var cursor = 0;
   rows.forEach(function(row, index) {
     if (index === userIndex) {
@@ -5359,6 +5457,7 @@ function syncUserStatsIntoBoxScore(gameResult, stats) {
       var oldThreeRate = Math.max(0, Math.min(1, (Number(row.threeA) || 0) / oldFga));
       var oldThreePct = row.threeA ? Math.max(0, Math.min(1, (Number(row.threeM) || 0) / row.threeA)) : 0;
       var oldFtMissRate = Math.max(0, (Number(row.fta) || 0) - (Number(row.ftm) || 0)) / Math.max(1, Number(row.ftm) || 0);
+      row.mins = teammateMinutes[cursor];
       row.pts = otherPoints[cursor++];
       if (row.pts <= 0) {
         row.fgm = row.fga = row.threeM = row.threeA = row.ftm = row.fta = 0;
@@ -5368,7 +5467,7 @@ function syncUserStatsIntoBoxScore(gameResult, stats) {
         row.fgm = Math.min(row.fga, Math.round(row.fga * oldFgPct));
         row.threeA = Math.min(row.fga, Math.round(row.fga * oldThreeRate));
         row.threeM = Math.min(row.threeA, Math.round(row.threeA * oldThreePct));
-        var twoM = Math.max(0, row.fgm - row.threeM);
+        var twoM = Math.max(0, Math.min(row.fgm - row.threeM, row.fga - row.threeA));
         while (row.threeM * 3 + twoM * 2 > row.pts) {
           if (twoM > 0) twoM--;
           else if (row.threeM > 0) row.threeM--;
@@ -5380,6 +5479,9 @@ function syncUserStatsIntoBoxScore(gameResult, stats) {
       }
     }
   });
+  const away = Object.keys(gameResult.boxScore).find(t => t !== STATE.careerTeam);
+  constrainTeamTotals(gameResult.boxScore,STATE.careerTeam,away);
+  for (const key of ['reb','ast','stl']) stats[key] = rows[userIndex][key];
 }
 
 /** 生成你的球员数据：分钟、球权、出手类型和每项数据分别由对应属性驱动。 */
@@ -5391,7 +5493,7 @@ function getFanHomeFormBonus(gameResult) {
   return clampCareerEffect(fan * 0.0004, -0.003, 0.006);
 }
 
-function generatePlayerStatsNew(attrs, gameResult, isPlayoff) {
+function generatePlayerStatsNew(attrs, gameResult, isPlayoff, injurySeverity) {
   var opponentTeam = gameResult && gameResult.teamB && (gameResult.teamB.id || (typeof gameResult.teamB === 'string' ? gameResult.teamB : null));
   var matchPlan = isPlayoff && window.PP_CAREER_EVENTS && PP_CAREER_EVENTS.getMatchPlanModifiers ? PP_CAREER_EVENTS.getMatchPlanModifiers(opponentTeam) : { three:1, mid:1, rim:1, foul:1, assist:1, usage:1 };
   const pos = STATE.position || 'PG';
@@ -5443,7 +5545,8 @@ function generatePlayerStatsNew(attrs, gameResult, isPlayoff) {
       }
     }
   } catch (e) {}
-  const teamFGA = pace * 0.896;
+  const environment = getSeasonEnvironment();
+  const teamFGA = pace * environment.fga / environment.pace;
   const scoringAverage = userProductionRating(((parseInt(attrs.threePT)||50) + (parseInt(attrs.MID)||50) + (parseInt(attrs.FIN)||50)) / 3);
   const aggression = Math.max(0.78, Math.min(1.08, 0.96 + (scoringAverage - 70) * 0.004));
   const expectedFgaRaw = teamFGA * minsFactor * usage * aggression * (1 - defensePressure * 1.5) * (1 - oppDefPos * 0.05) * USER_PLAYER_SCORING_SCALE;
@@ -5465,6 +5568,7 @@ function generatePlayerStatsNew(attrs, gameResult, isPlayoff) {
   distWeights.FIN *= 1 + (dunkM - 1) * 0.50 + (postM - 1) * 0.60 + (breakM - 1) * 0.28;
   var systemThree = typeof getTeamSystemEffects === 'function' ? (Number(getTeamSystemEffects(STATE.careerTeam).three) || 0) : 0;
   if (systemThree) distWeights.threePT = Math.max(0.01, distWeights.threePT + systemThree);
+  distWeights.threePT *= environment.threeRate / 0.36;
   distWeights.threePT *= matchPlan.three; distWeights.MID *= matchPlan.mid; distWeights.FIN *= matchPlan.rim;
   const distTotal = Math.max(0.001, distWeights.threePT + distWeights.MID + distWeights.FIN);
   const threeA = Math.max(0, Math.min(fga, Math.round(fga * distWeights.threePT / distTotal)));
@@ -5519,7 +5623,8 @@ function generatePlayerStatsNew(attrs, gameResult, isPlayoff) {
   const stl = samplePoisson(stl36 * mins / 36 * paceScale);
   const blk = samplePoisson(blk36 * mins / 36 * paceScale);
   const tov = samplePoisson(tov36 * mins / 36 * paceScale);
-  const stats = { pts, reb, ast, stl, blk, tov, fgm, fga, ftm, fta, threeM, threeA, mins };
+  let stats = { pts, reb, ast, stl, blk, tov, fgm, fga, ftm, fta, threeM, threeA, mins };
+  if (injurySeverity) stats = scaleHurtStats(stats, injurySeverity);
   syncUserStatsIntoBoxScore(gameResult, stats);
   return stats;
 }
@@ -5722,7 +5827,7 @@ function processAllRemainingDays() {
 /** 赛季结束 — 停留在赛季页面，让用户选择下一步 */
 function showEndOfSeason() {
   processAllRemainingDays();
-  // 隐藏 sh-top，只显示 eos-container
+  // 操作按钮留在上方，读档后也可以回看常规赛逐场记录。
   html('season-header').innerHTML = '';
   const seed = getConferenceSeed(STATE.careerTeam);
   
@@ -5753,9 +5858,11 @@ function showEndOfSeason() {
         <button class="btn btn-secondary btn-sm" onclick="showCurrentTeamRoster()" style="flex:1;">👥 查看阵容</button>
       </div>
     </div>
+    <div class="dot-grid" id="simDotGrid"></div>
   `;
+  renderRegularSeasonDots();
   // 滚动到顶部
-  document.querySelector('.sim-header')?.scrollIntoView({ behavior: 'smooth' });
+  window.scrollTo({top:0,behavior:'smooth'});
   setTimeout(function() { maybeShowFirstSixtyWinCelebration(); }, 260);
 }
 
@@ -6015,11 +6122,17 @@ function switchCalendar(idx) {
 }
 
 /** 点击已赛场次 → 弹窗显示比分 + 你的表现 */
-function showGamePopup(seasonDay) {
-  
-  const gameData = STATE.season.games.find(gg => gg.game.day === seasonDay);
-  if (!gameData) return;
-  const { result, stats, game } = gameData;
+function showGamePopup(seasonDay, index) {
+  const s = STATE.season;
+  const gameData = index == null ? s.games.find(gg => gg.game?.day === seasonDay) : s.games[index];
+  const game = gameData?.game || s.schedule[index];
+  const result = gameData?.result || game?.result;
+  if (!game || !result) return;
+  const stats = gameData?.stats;
+  const role = result.rotation;
+  const note = gameData?.suspended ? (gameData.skipReason === 'suspension' ? '禁赛' : gameData.skipReason === 'injury' ? '伤病休战' : '缺阵') :
+    (gameData?.playedThroughInjury ? '带伤出战 · ' : '') + (role ? (role.starter ? '首发' : '替补') + ' · 计划 ' + role.plan + ' 分钟 · ' : '') +
+    (stats ? '出场 ' + stats.mins + ' 分钟' : '缺少个人记录');
   
   const teamName = getTeamName(STATE.careerTeam);
   const oppName = getTeamName(game.opponent);
@@ -6037,6 +6150,11 @@ function showGamePopup(seasonDay) {
     </div>`;
   }
   
+  if (result.ot) {
+    const sum = q => (q || []).slice(0,4).reduce((n,x) => n + x, 0);
+    quartersHtml += '<div class="review-ot">加时合计　' + (result.scoreA - sum(result.qScoresA)) + ' − ' + (result.scoreB - sum(result.qScoresB)) + '</div>';
+  }
+
   // 使用你的实际比赛数据（与场均统计同源）
   const myPts = stats?.pts ?? 0;
   const myReb = stats?.reb ?? 0;
@@ -6046,7 +6164,6 @@ function showGamePopup(seasonDay) {
   const myTov = Math.round(stats?.tov ?? 0);
   const myFgm = stats?.fgm ?? 0;
   const myFga = stats?.fga ?? 0;
-  const myMin = stats?.mins ?? 0;
   const myThreeM = stats?.threeM ?? 0;
   const myThreeA = stats?.threeA ?? 0;
   const myFtm = stats?.ftm ?? 0;
@@ -6059,8 +6176,11 @@ function showGamePopup(seasonDay) {
   
   const modal = document.createElement('div');
   modal.className = 'modal-overlay';
+  modal.id = 'season-game-review';
+  modal.setAttribute('role','dialog');
+  modal.setAttribute('aria-label','比赛回看');
   modal.innerHTML = `
-    <div class="modal-content" style="max-width:310px;">
+    <div class="modal-content" style="max-width:360px;">
       <div class="modal-header" style="padding:8px 12px;">
         <span style="font-family:var(--font-display);font-size:15px;">${result.won ? '✅' : '❌'} ${myTeamTotal}-${oppTotal}</span>
         <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">✕</button>
@@ -6074,6 +6194,9 @@ function showGamePopup(seasonDay) {
         ${quartersHtml}
       </div>
       
+      <div class="review-role">${escapeCareerArchiveHtml(note)}
+        ${result.assignment ? '<small>' + escapeCareerArchiveHtml(result.assignment) + '</small>' : ''}
+      </div>
       <!-- 你的数据 -->
       <div style="padding:6px 12px 10px;">
         <div style="font-family:var(--font-display);font-size:12px;color:var(--orange);margin-bottom:4px;">📊 我的表现</div>
@@ -6111,8 +6234,12 @@ function showGamePopup(seasonDay) {
       </div>
       
     </div>`;
+  const close = modal.querySelector('.modal-close');
+  close.setAttribute('aria-label','关闭比赛记录');
   modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+  modal.onkeydown = e => { if (e.key === 'Escape') modal.remove(); };
   document.body.appendChild(modal);
+  close.focus({preventScroll:true});
 }
 
 // ==================== 排行榜弹窗 ====================
@@ -6288,43 +6415,63 @@ function _simToDay(targetDay) {
 */
 
 // ==================== Play-In 附加赛 ====================
-function renderPlayIn() {
-  showScreen('screen-playoffs');
-  
-  const conf = getConference(STATE.careerTeam);
-  const sorted = getConferenceSorted(conf);
-  const mySeed = getConferenceSeed(STATE.careerTeam);
-  
-  // 提取附加赛球队 (7-10)
-  const playInTeams = sorted.filter(t => {
-    const s = getConferenceSeed(t.team);
-    return s >= 7 && s <= 10;
-  });
-  
-  // 确定各队角色
-  const seed7 = playInTeams.find(t => getConferenceSeed(t.team) === 7);
-  const seed8 = playInTeams.find(t => getConferenceSeed(t.team) === 8);
-  const seed9 = playInTeams.find(t => getConferenceSeed(t.team) === 9);
-  const seed10 = playInTeams.find(t => getConferenceSeed(t.team) === 10);
-  
-  STATE.season.playInState = {
+function createPlayInState(conf) {
+  const [seed7, seed8, seed9, seed10] = getConferenceSorted(conf).slice(6, 10);
+  return {
     seed7, seed8, seed9, seed10,
-    gameAResult: null,  // 7v8
-    gameBResult: null,  // 9v10
-    gameCResult: null,  // 败7/8 vs 胜9/10
-    isEliminated: false,
-    playoffSeed: null,  // 最终进入季后赛的种子 (7 or 8)
+    gameAResult: null, gameBResult: null, gameCResult: null,
+    isEliminated: false, playoffSeed: null,
   };
-  
-  renderPlayInUI();
 }
+
+function getPlayInMatch(pi, gameId) {
+  if (gameId === 'A') return [pi.seed7?.team, pi.seed8?.team, '第7vs8种子'];
+  if (gameId === 'B') return [pi.seed9?.team, pi.seed10?.team, '第9vs10种子'];
+  if (gameId === 'C') return [pi.gameAResult?.loser, pi.gameBResult?.winner, '败者组决赛'];
+  return [];
+}
+
+function autoSimNonUserPlayInGames(pi, playerTeam) {
+  for (const gameId of ['A', 'B', 'C']) {
+    const key = 'game' + gameId + 'Result';
+    const [teamA, teamB, label] = getPlayInMatch(pi, gameId);
+    if (pi[key] || !teamA || !teamB || teamA === playerTeam || teamB === playerTeam) continue;
+
+    const result = simulate82StyleMatchup(teamA,teamB,{teamAHome:true,isPlayoff:true,includeBoxScore:false});
+    const aWins = result.won;
+    pi[key] = {
+      winner: aWins ? teamA : teamB,
+      loser: aWins ? teamB : teamA,
+      teamAScore: result.scoreA,
+      teamBScore: result.scoreB,
+      label,
+    };
+  }
+}
+
+function preparePlayerPlayIn() {
+  const season = STATE.season;
+  const team = STATE.careerTeam;
+  const pi = season.playInState || (season.playInState = createPlayInState(getConference(team)));
+  autoSimNonUserPlayInGames(pi, team);
+  pi.playoffSeed = pi.gameAResult?.winner === team ? 7 : pi.gameCResult?.winner === team ? 8 : null;
+  pi.isEliminated = pi.gameBResult?.loser === team || pi.gameCResult?.loser === team;
+  if (pi.isEliminated) {
+    season.playoffEliminated = true;
+    season.playoffsDone = true;
+  }
+  return pi;
+}
+
+// 比赛回调只属于发起它的赛季。等待返回主页存档时保留结算，退出成功则丢弃回调。
+var activePlayInGame = null;
 
 function renderPlayInUI() {
   const pi = STATE.season.playInState;
   if (!pi) return;
   
   const isMyTeam = (team) => team === STATE.careerTeam;
-  const myTeam = STATE.careerTeam;
+  const busy = activePlayInGame?.season === STATE.season;
   
   let h = `<div class="playin-container" style="padding:8px 0;">`;
   h += `<div style="text-align:center;margin-bottom:12px;">
@@ -6344,7 +6491,7 @@ function renderPlayInUI() {
         <div style="text-align:center;flex:1;">${getTeamName(pi.seed8?.team) || '?'}<br><span style="font-size:11px;color:var(--text-dim);">${pi.seed8?.wins || 0}胜</span></div>
       </div>`;
     if (myInA) {
-      h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('A')" style="margin-top:6px;">▶ 模拟附加赛第7vs8</button>`;
+      h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('A')" ${busy ? 'disabled' : ''} style="margin-top:6px;">▶ 模拟7vs8</button>`;
     }
   } else {
     const winTeam = gA.winner;
@@ -6370,7 +6517,7 @@ function renderPlayInUI() {
         <div style="text-align:center;flex:1;">${getTeamName(pi.seed10?.team) || '?'}<br><span style="font-size:11px;color:var(--text-dim);">${pi.seed10?.wins || 0}胜</span></div>
       </div>`;
     if (myInB) {
-      h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('B')" style="margin-top:6px;">▶ 模拟附加赛第9vs10</button>`;
+      h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('B')" ${busy ? 'disabled' : ''} style="margin-top:6px;">▶ 模拟9vs10</button>`;
     }
   } else {
     const winTeam = gB.winner;
@@ -6390,17 +6537,19 @@ function renderPlayInUI() {
     const teamA = gA.loser;
     const teamB = gB.winner;
     const myInC = isMyTeam(teamA) || isMyTeam(teamB);
+    const seedA = [pi.seed7, pi.seed8].find(entry => entry?.team === teamA);
+    const seedB = [pi.seed9, pi.seed10].find(entry => entry?.team === teamB);
     
     h += `<div class="playin-game" style="background:var(--bg-card);border-radius:var(--radius);padding:12px;margin-bottom:10px;border:1px solid var(--border);">`;
     h += `<div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">🏀 败者组决赛 · 胜者晋级季后赛（8号种子）</div>`;
     if (!gC) {
       h += `<div style="display:flex;justify-content:space-around;align-items:center;padding:8px 0;">
-        <div style="text-align:center;flex:1;">${getTeamName(teamA)}<br><span style="font-size:11px;color:var(--text-dim);">${pi.seed8?.wins || 0}胜</span></div>
+        <div style="text-align:center;flex:1;">${getTeamName(teamA)}<br><span style="font-size:11px;color:var(--text-dim);">${seedA?.wins || 0}胜</span></div>
         <div style="font-size:18px;font-weight:700;color:var(--accent);padding:0 12px;">VS</div>
-        <div style="text-align:center;flex:1;">${getTeamName(teamB)}<br><span style="font-size:11px;color:var(--text-dim);">${pi.seed9?.wins || 0}胜</span></div>
+        <div style="text-align:center;flex:1;">${getTeamName(teamB)}<br><span style="font-size:11px;color:var(--text-dim);">${seedB?.wins || 0}胜</span></div>
       </div>`;
       if (myInC) {
-        h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('C')" style="margin-top:6px;">▶ 模拟附加赛败者组决赛</button>`;
+        h += `<button class="btn btn-gold btn-sm" onclick="simPlayInGame('C')" ${busy ? 'disabled' : ''} style="margin-top:6px;">▶ 模拟败者组决赛</button>`;
       }
     } else {
       const winTeam = gC.winner;
@@ -6416,8 +6565,8 @@ function renderPlayInUI() {
   }
   
   // 检查是否晋级季后赛
-  if (checkPlayInComplete()) {
-    const ps = STATE.season.playInState.playoffSeed;
+  if (pi.gameCResult && pi.playoffSeed) {
+    const ps = pi.playoffSeed;
     h += `<button class="btn btn-gold" onclick="renderPlayoffs()" style="margin-top:8px;">🏀 进入季后赛（${ps}号种子）</button>`;
   } else if (pi.isEliminated) {
     h += `<button class="btn btn-secondary" onclick="showSeasonResults()" style="margin-top:8px;">📊 查看赛季总结</button>`;
@@ -6426,174 +6575,71 @@ function renderPlayInUI() {
   h += `</div>`;
   document.getElementById('playoffs-area').innerHTML = h;
   
-  // ★ 自动模拟不涉及玩家的附加赛比赛
-  setTimeout(autoSimNonUserPlayInGames, 100);
-}
-
-/** 自动模拟不涉及玩家的附加赛比赛 */
-function autoSimNonUserPlayInGames() {
-  const pi = STATE.season.playInState;
-  if (!pi || pi.isEliminated || pi.playoffSeed) return;
-  
-  const myTeam = STATE.careerTeam;
-  const inA = pi.seed7 && (pi.seed7.team === myTeam || pi.seed8.team === myTeam);
-  const inB = pi.seed9 && (pi.seed9.team === myTeam || pi.seed10.team === myTeam);
-  
-  // 玩家在 Game A → 自动模拟 Game B（9vs10）
-  if (inA && !pi.gameBResult && pi.seed9 && pi.seed10) {
-    simPlayInGame('B');
-    return;
-  }
-  
-  // 玩家在 Game B → 自动模拟 Game A（7vs8）
-  if (inB && !pi.gameAResult && pi.seed7 && pi.seed8) {
-    simPlayInGame('A');
-    return;
-  }
-  
-  // Game A 已打完且玩家输了 → 玩家进入Game C, 需要 Game B 完成
-  if (pi.gameAResult && !pi.gameBResult && pi.seed9 && pi.seed10 && pi.gameAResult.loser === myTeam) {
-    simPlayInGame('B');
-    return;
-  }
-  
-  // Game B 已打完且玩家赢了 → 需要 Game A 完成才能进行 Game C
-  if (pi.gameBResult && !pi.gameAResult && pi.seed7 && pi.seed8 && pi.gameBResult.winner) {
-    simPlayInGame('A');
-    return;
-  }
 }
 
 function simPlayInGame(gameId) {
+  const season = STATE.season;
+  const pi = season?.playInState;
+  const playerTeam = STATE.careerTeam;
+  if (!pi || !season.isPlayoffs || season.playoffsDone || season.playoffBracket || homepageExitPromise ||
+      activePlayInGame?.season === season || season.schedule?.some(game => !game.simulated)) return;
+
+  const [teamA, teamB, label] = getPlayInMatch(pi, gameId);
+  const resultKey = 'game' + gameId + 'Result';
+  if (!teamA || !teamB || pi[resultKey] || (teamA !== playerTeam && teamB !== playerTeam)) return;
+
   trackEvent({act:"click",blk:"BMC098",pos:"TC11",label:"模拟附加赛"});
-  const pi = STATE.season.playInState;
-  if (!pi) return;
-  
-  let teamA, teamB, resultKey, label;
-  
-  if (gameId === 'A') {
-    teamA = pi.seed7.team;
-    teamB = pi.seed8.team;
-    resultKey = 'gameAResult';
-    label = '第7vs8种子';
-  } else if (gameId === 'B') {
-    teamA = pi.seed9.team;
-    teamB = pi.seed10.team;
-    resultKey = 'gameBResult';
-    label = '第9vs10种子';
-  } else if (gameId === 'C') {
-    teamA = pi.gameAResult.loser;
-    teamB = pi.gameBResult.winner;
-    resultKey = 'gameCResult';
-    label = '败者组决赛';
-  }
-  
-  const myTeam = STATE.careerTeam;
-  const isMine = teamA === myTeam || teamB === myTeam;
-  if (isMine && typeof liveOrSkipUserPack === 'function') {
-    var opp = teamA === myTeam ? teamB : teamA;
-    liveOrSkipUserPack(opp, {
-      isPlayoff: true,
-      playIn: true,
-      teamAHome: teamA === myTeam,
-      title: '附加赛',
-      reason: label + '，对阵 ' + getTeamName(opp) + '。一场定胜负。'
-    }, function (pack) {
-      var userWon = !!pack.result.won;
-      var winner = userWon ? myTeam : opp;
-      var loser = userWon ? opp : myTeam;
-      var result = {
-        winner: winner, loser: loser,
-        teamAScore: teamA === myTeam ? pack.result.scoreA : pack.result.scoreB,
-        teamBScore: teamA === myTeam ? pack.result.scoreB : pack.result.scoreA,
-        label: label,
-        boxScore: pack.result.boxScore,
-        myStats: pack.stats
-      };
-      pi[resultKey] = result;
-      var stats = pack.stats;
-      if (stats && STATE.season && STATE.season.playoffStats) {
-        var po = STATE.season.playoffStats;
-        po.pts += stats.pts; po.reb += stats.reb; po.ast += stats.ast;
-        po.stl += stats.stl; po.blk += stats.blk; po.tov += stats.tov;
-        po.fgm += stats.fgm; po.fga += stats.fga;
-        po.ftm += stats.ftm; po.fta += stats.fta;
-        po.threeM += stats.threeM; po.threeA += stats.threeA;
-        po.mins = (po.mins || 0) + stats.mins;
-        po.games++;
-      }
-      if (winner === myTeam) {
-        if (gameId === 'A') pi.playoffSeed = 7;
-        else if (gameId === 'C') pi.playoffSeed = 8;
-      }
-      if (loser === myTeam && (gameId === 'B' || gameId === 'C')) pi.isEliminated = true;
-      renderPlayInUI();
-      if (checkPlayInComplete()) STATE.season._playoffRound = 1;
-    });
-    return;
-  }
-
-  // 模拟单场
-  const powerA = calcTeamPowerWithPlayer(teamA);
-  const powerB = calcTeamPowerWithPlayer(teamB);
-  const avgA = (powerA.offense + powerA.defense + powerA.depth) / 3;
-  const avgB = (powerB.offense + powerB.defense + powerB.depth) / 3;
-  
-  // 增加随机性，让附加赛更刺激
-  const rand = rngNext();
-  const winProb = avgA / (avgA + avgB + 0.01);
-  const adjustedProb = winProb * 0.6 + 0.2 + rand * 0.2; // 40-80%范围，增加变数
-  const aWins = rngNext() < adjustedProb;
-  
-  const winner = aWins ? teamA : teamB;
-  const loser = aWins ? teamB : teamA;
-  
-  const result = {
-    winner, loser,
-    teamAScore: Math.round(avgA * (0.8 + rngNext() * 0.4)),
-    teamBScore: Math.round(avgB * (0.8 + rngNext() * 0.4)),
-    label,
-  };
-  
-  pi[resultKey] = result;
-  
-  // 检测是否涉及玩家
-  if (winner === myTeam) {
-    if (gameId === 'A') {
-      pi.playoffSeed = 7;
-    } else if (gameId === 'C') {
-      pi.playoffSeed = 8;
-    }
-  }
-  if (loser === myTeam && gameId === 'B') {
-    pi.isEliminated = true;
-  }
-  if (loser === myTeam && gameId === 'C') {
-    pi.isEliminated = true;
-  }
-  
+  const run = activePlayInGame = { season };
+  const opponent = teamA === playerTeam ? teamB : teamA;
+  const playerIsHome = teamA === playerTeam;
   renderPlayInUI();
-  
-  // ★ 附加赛晋级后，用户通过UI按钮手动进入季后赛
-  if (checkPlayInComplete()) {
-    STATE.season._playoffRound = 1;
+  function settle(pack) {
+    if (STATE.season !== season || activePlayInGame !== run || pi[resultKey]) return;
+    if (homepageExitPromise) {
+      homepageExitPromise.then(() => settle(pack));
+      return;
+    }
+    activePlayInGame = null;
+    const { result, stats } = pack;
+    pi[resultKey] = {
+      winner: result.won ? playerTeam : opponent,
+      loser: result.won ? opponent : playerTeam,
+      teamAScore: playerIsHome ? result.scoreA : result.scoreB,
+      teamBScore: playerIsHome ? result.scoreB : result.scoreA,
+      label,
+      boxScore: result.boxScore,
+      myStats: stats,
+    };
+    if (stats && season.playoffStats) {
+      const totals = season.playoffStats;
+      for (const key of ['pts', 'reb', 'ast', 'stl', 'blk', 'tov', 'fgm', 'fga', 'ftm', 'fta', 'threeM', 'threeA', 'mins']) {
+        totals[key] = (totals[key] || 0) + (stats[key] || 0);
+      }
+      totals.games = (totals.games || 0) + 1;
+    }
+    if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.settleGame(
+      PP_CAREER_EVENTS.matchKey(opponent,{isPlayoff:true,title:'附加赛'}), stats, result, {isPlayoff:true});
+    preparePlayerPlayIn();
+    renderPlayInUI();
+    autoSaveGame();
   }
-}
-
-function checkPlayInComplete() {
-  const pi = STATE.season.playInState;
-  if (!pi) return false;
-  if (pi.isEliminated) return false;
-  
-  // 已经通过Game A直接晋级
-  if (pi.playoffSeed === 7) return true;
-  
-  // Game A + Game B完成后，Game C也完成则晋级
-  if (pi.gameAResult && pi.gameBResult && pi.gameCResult) {
-    if (pi.playoffSeed === 8) return true;
+  try {
+    const events = season.events;
+    if (events && (events.suspensionGamesLeft > 0 || events.injuryGamesLeft > 0)) {
+      if (events.suspensionGamesLeft > 0) events.suspensionGamesLeft--;
+      else if (--events.injuryGamesLeft === 0) events.injuryReturnNextGame = true;
+      settle({ result:simulateGameNew(playerTeam,opponent,0,null,{isPlayoff:true,teamAHome:playerIsHome,userOut:true}), stats:null });
+      return;
+    }
+    liveOrSkipUserPack(opponent, {
+      isPlayoff: true, playIn: true, teamAHome: playerIsHome,
+      title: '附加赛', reason: label + '，对阵 ' + getTeamName(opponent) + '。一场定胜负。'
+    }, settle);
+  } catch (error) {
+    if (activePlayInGame === run) activePlayInGame = null;
+    renderPlayInUI();
+    throw error;
   }
-  
-  return false;
 }
 
 // ==================== 赛季结束 ====================
@@ -6625,21 +6671,12 @@ function endSeason() {
 
 // ==================== 季后赛系统（真实排名版）====================
 /** 为指定分区构建季后赛对阵数据结构 */
-function buildPlayoffBracket(conf, playInState) {
+function buildPlayoffBracket(conf, playIn) {
   const sorted = getConferenceSorted(conf);
-  const teams = sorted.slice(0, 8);
-  
-  // ★ 附加赛结果替换7/8号种子
-  if (playInState && !playInState.isEliminated) {
-    // Game A winner → 7号种子
-    if (playInState.gameAResult?.winner) {
-      teams[6] = { team: playInState.gameAResult.winner, ovr: calcTeamPowerWithPlayer(playInState.gameAResult.winner) };
-    }
-    // Game C winner → 8号种子（只有C打完才确定）
-    if (playInState.gameCResult?.winner) {
-      teams[7] = { team: playInState.gameCResult.winner, ovr: calcTeamPowerWithPlayer(playInState.gameCResult.winner) };
-    }
-  }
+  const seventh = sorted.find(entry => entry.team === playIn?.gameAResult?.winner);
+  const eighth = sorted.find(entry => entry.team === playIn?.gameCResult?.winner);
+  const teams = [...sorted.slice(0, 6), seventh, eighth];
+  if (new Set(teams.filter(Boolean).map(entry => entry.team)).size !== 8) return null;
   return {
     conf: conf,
     teams: teams,
@@ -6660,145 +6697,76 @@ function buildPlayoffBracket(conf, playInState) {
   };
 }
 
-/** 自动模拟整个分区的季后赛（用于另一分区） */
-function autoSimConferenceBracket(confBracket) {
-  if (!confBracket) return;
-  const bracketOrder = [0, 7, 1, 6, 2, 5, 3, 4];
-  let roundTeams = bracketOrder.map(i => confBracket.teams[i]?.team).filter(Boolean);
-  
-  for (let r = 0; r < 3; r++) {
-    const pairs = [];
-    for (let i = 0; i < roundTeams.length; i += 2) {
-      if (i + 1 >= roundTeams.length) { pairs.push([roundTeams[i], null]); break; }
-      pairs.push([roundTeams[i], roundTeams[i + 1]]);
+/** 自动完成另一分区的季后赛，保留旧档中已经完成的场次。 */
+function autoSimConferenceBracket(bracket) {
+  if (bracket?.confChampion) return bracket.confChampion;
+  return window.PP_SEASON_REPORT?.completeConference?.(bracket);
+}
+
+function hasRecordedPlayoffSeries(bracket) {
+  return !!(bracket?.confChampion || bracket?.results?.length ||
+    bracket?.rounds?.some(round => round?.some(series => series?.winner || series?.progress?.seriesGames?.length)));
+}
+
+function preparePlayoffBrackets() {
+  const season = STATE.season;
+  const team = STATE.careerTeam;
+  const conf = getConference(team);
+  const otherConf = conf === 'EAST' ? 'WEST' : 'EAST';
+  if (!hasRecordedPlayoffSeries(season.playoffBracket)) {
+    const seed = getConferenceSeed(team);
+    let pi;
+    if (seed >= 7 && seed <= 10 && !season.playoffsDone) {
+      pi = preparePlayerPlayIn();
+    } else {
+      pi = season.playInState || (season.playInState = createPlayInState(conf));
+      autoSimNonUserPlayInGames(pi);
     }
-    const winners = [];
-    pairs.forEach(([tA, tB], idx) => {
-      if (!tB) { winners.push(tA); return; }
-      const pA = calcTeamPowerWithPlayer(tA);
-      const pB = calcTeamPowerWithPlayer(tB);
-      let wA = 0, wB = 0;
-      const sGames = [];
-      for (let g = 0; g < 7 && wA < 4 && wB < 4; g++) {
-        const gameCtx = getPlayoffSeriesGameContext(tA, tB, g);
-        const gr = simulateGameNew(tA, tB, gameCtx.seedBonus, null, { teamAHome:gameCtx.teamAHome, isPlayoff:true });
-        if (gr.won) wA++; else wB++;
-        sGames.push({ myScore: gr.scoreA, oppScore: gr.scoreB, won: gr.won, home: gameCtx.teamAHome, qScoresA: gr.qScoresA, qScoresB: gr.qScoresB, boxScore: gr.boxScore });
-      }
-      const sWinner = wA >= 4 ? tA : tB;
-      winners.push(sWinner);
-      
-      // 存储结果
-      if (confBracket.rounds[r]) {
-        const seriesIdx = idx;
-        if (!confBracket.rounds[r][seriesIdx]) {
-          confBracket.rounds[r][seriesIdx] = { high: null, low: null, winner: null };
-        }
-        const s = confBracket.rounds[r][seriesIdx];
-        if (r === 0) {
-          const orderIdx = idx * 2;
-          s.high = confBracket.teams[bracketOrder[orderIdx]];
-          s.low = confBracket.teams[bracketOrder[orderIdx + 1]];
-        } else {
-          s.high = { team: tA };
-          s.low = { team: tB };
-        }
-        s.winner = sWinner;
-      }
-      
-      confBracket.results.push({
-        round: r, seriesIdx: idx,
-        roundName: ['首轮', '分区半决赛', '分区决赛'][r],
-        teamA: tA, teamB: tB,
-        winner: sWinner,
-        winnerWins: wA >= 4 ? wA : wB,
-        loserWins: wA >= 4 ? wB : wA,
-        aWon: wA >= 4,
-        seriesGames: sGames,
-        isMySeries: false,
-      });
-      
-      // 更新下一轮槽位（NBA标准：1v8胜者vs4v5胜者，2v7胜者vs3v6胜者）
-      if (r < 2) {
-        const nr = confBracket.rounds[r + 1];
-        if (nr) {
-          var ni, isHigh;
-          if (r === 0) {
-            ni = (idx === 0 || idx === 3) ? 0 : 1;
-            isHigh = (idx === 0 || idx === 1);
-          } else {
-            ni = 0;
-            isHigh = idx === 0;
-          }
-          if (!nr[ni]) nr[ni] = { high: null, low: null, winner: null };
-          if (isHigh) nr[ni].high = { team: sWinner };
-          else nr[ni].low = { team: sWinner };
-        }
-      }
-    });
-    roundTeams = winners;
+    if (!pi.gameCResult) {
+      // 旧版会预先创建首轮占位对阵。有已打场次的旧档走上方的保留分支。
+      season.playoffBracket = null;
+      return false;
+    }
+    const teams = season.playoffBracket?.teams;
+    if (teams?.[6]?.team !== pi.gameAResult.winner || teams?.[7]?.team !== pi.gameCResult.winner) {
+      season.playoffBracket = buildPlayoffBracket(conf, pi);
+      delete season._playoffRound;
+    }
   }
-  confBracket.confChampion = roundTeams[0] || null;
-  confBracket.currentRound = 3;
+  if (!hasRecordedPlayoffSeries(season.otherBracket)) {
+    const pi = season.otherPlayInState || (season.otherPlayInState = createPlayInState(otherConf));
+    autoSimNonUserPlayInGames(pi);
+    const teams = season.otherBracket?.teams;
+    if (teams?.[6]?.team !== pi.gameAResult?.winner || teams?.[7]?.team !== pi.gameCResult?.winner) {
+      season.otherBracket = buildPlayoffBracket(otherConf, pi);
+    }
+  }
+  const teams = season.playoffBracket?.teams || [];
+  const index = teams.findIndex(entry => entry?.team === team);
+  season.playoffSeed = index < 0 ? null : index + 1;
+  return !!(season.playoffBracket && season.otherBracket);
 }
 
 function renderPlayoffs() {
-  STATE.season.isPlayoffs = true;
+  const season = STATE.season;
+  if (!season || !STATE.careerTeam || season.schedule?.some(game => !game.simulated)) return;
+  if (getConferenceSeed(STATE.careerTeam) > 10 && !hasRecordedPlayoffSeries(season.playoffBracket)) return;
   trackEvent({act:"click",blk:"BMC098",pos:"TC10",label:"进入季后赛"});
+  season.isPlayoffs = true;
   showScreen('screen-playoffs');
-  
-  // 安全检查
-  if (!STATE.season || !STATE.careerTeam) {
-    showScreen('screen-season');
-    return;
+  if (getConferenceSeed(STATE.careerTeam) >= 7 && !hasRecordedPlayoffSeries(season.playoffBracket)) {
+    const pi = preparePlayerPlayIn();
+    if (!pi.gameCResult || pi.isEliminated) {
+      // 旧版在附加赛结束前创建了占位首轮。只有尚未打过正式比赛的占位可以清除。
+      season.playoffBracket = null;
+      renderPlayInUI();
+      return;
+    }
   }
-  
-  // ★ 附加赛检测：种子7-10且附加赛未完成 → 初始化附加赛
-  const seed = getConferenceSeed(STATE.careerTeam);
-  let pi = STATE.season.playInState;
-  const playInNeeded = seed >= 7 && seed <= 10;
-  const playInComplete = pi?.playoffSeed != null && !pi?.isEliminated;
-  const playInEliminated = pi?.isEliminated;
-  
-  if (playInNeeded && !playInComplete && !playInEliminated && (!pi || !pi.seed7)) {
-    // 初始化附加赛状态
-    const conf = getConference(STATE.careerTeam);
-    const sorted = getConferenceSorted(conf);
-    const playInTeams = sorted.filter(t => {
-      const s = getConferenceSeed(t.team);
-      return s >= 7 && s <= 10;
-    });
-    const seed7 = playInTeams.find(t => getConferenceSeed(t.team) === 7);
-    const seed8 = playInTeams.find(t => getConferenceSeed(t.team) === 8);
-    const seed9 = playInTeams.find(t => getConferenceSeed(t.team) === 9);
-    const seed10 = playInTeams.find(t => getConferenceSeed(t.team) === 10);
-    
-    STATE.season.playInState = {
-      seed7, seed8, seed9, seed10,
-      gameAResult: null, gameBResult: null, gameCResult: null,
-      isEliminated: false, playoffSeed: null,
-    };
-    pi = STATE.season.playInState;
-  }
-  
-  // 季后赛流程
-  const pi2 = STATE.season.playInState;
-  const mySeed = pi2?.playoffSeed || seed;
-  const conf = getConference(STATE.careerTeam);
-  
-  // ★ 附加赛结果修正种子：用附加赛晋级者替换原7/8号种子
-  const bracket = buildPlayoffBracket(conf, pi2);
-  const otherConf = conf === 'EAST' ? 'WEST' : 'EAST';
-  const otherBracket = buildPlayoffBracket(otherConf);
-  
-  // 自动模拟另一分区的季后赛（用户不能操作）
-  autoSimConferenceBracket(otherBracket);
-  
-  STATE.season.playoffBracket = bracket;
-  STATE.season.otherBracket = otherBracket;
-  STATE.season.playoffSeed = mySeed;
-  STATE.season._viewConf = conf;
-  
+  if (!preparePlayoffBrackets()) return;
+  autoSimConferenceBracket(season.otherBracket);
+  season._viewConf = season._viewConf || season.playoffBracket.conf;
+  if (season.isChampion) { showSeasonResults(); return; }
   renderPlayoffBracketUI();
 }
 
@@ -6806,7 +6774,7 @@ function renderPlayoffBracketUI() {
   const bracket = STATE.season?.playoffBracket;
   if (!bracket) { renderPlayoffs(); return; }
   
-  const mySeed = STATE.season.playoffSeed || getConferenceSeed(STATE.careerTeam);
+  const mySeed = STATE.season.playoffSeed;
   const viewConf = STATE.season._viewConf || bracket.conf;
   const isViewingOther = viewConf !== bracket.conf;
   
@@ -6822,9 +6790,8 @@ function renderPlayoffBracketUI() {
   const roundNames = [];
   
   // ★ 附加赛作为第0轮（如果经历过附加赛）
-  const pi = STATE.season.playInState;
-  const hasPlayIn = pi && pi.seed7 && !isViewingOther;
-  const piCompleted = pi?.playoffSeed != null && !pi?.isEliminated;
+  const pi = isViewingOther ? STATE.season.otherPlayInState : STATE.season.playInState;
+  const hasPlayIn = !!pi?.gameCResult;
   if (hasPlayIn) {
     const playInEntries = [];
     const myTeam = STATE.careerTeam;
@@ -6901,23 +6868,10 @@ function renderPlayoffBracketUI() {
     allRoundData.push(entries);
   }
   
-  // 当前轮次（默认为第一轮或最近未完成的轮次）
+  // 默认定位到最近尚未完成的玩家系列赛。
   if (STATE.season._playoffRound === undefined) {
-    STATE.season._playoffRound = 0;
-    // 附加赛已晋级 → 直接跳到第一轮
-    if (piCompleted) STATE.season._playoffRound = allRoundData.length > 1 ? 1 : 0;
-    else {
-      // 找到第一个有未完成系列赛的轮次
-      for (let i = 0; i < allRoundData.length; i++) {
-        const hasActive = allRoundData[i].some(e => e && !e.isComplete && e.isMySeries);
-        if (hasActive) { STATE.season._playoffRound = i; break; }
-      }
-    }
-  }
-  // ★ 附加赛刚打完 → 自动跳到首轮
-  if (STATE.season._playoffRound === 0 && hasPlayIn && piCompleted && allRoundData.length > 1) {
-    const piRoundAllDone = allRoundData[0].every(e => e && e.isComplete);
-    if (piRoundAllDone) STATE.season._playoffRound = 1;
+    const activeRound = allRoundData.findIndex(entries => entries.some(e => e && !e.isComplete && e.isMySeries));
+    STATE.season._playoffRound = activeRound >= 0 ? activeRound : (hasPlayIn ? 1 : 0);
   }
   const curRound = Math.min(STATE.season._playoffRound, allRoundData.length - 1);
   
@@ -6942,7 +6896,7 @@ function renderPlayoffBracketUI() {
   var isFinals = roundNames[curRound] === '总决赛';
   h += `<div class="bv-header">
     <div class="bv-header-title">${isFinals ? '🏆 NBA总决赛' : (confName + ' 季后赛')}</div>
-    <div class="bv-header-sub">${!isViewingOther ? (isFinals ? '总决赛' : `${getTeamName(STATE.careerTeam)} · 第${mySeed}种子`) : ''}</div>
+    <div class="bv-header-sub">${!isViewingOther ? (isFinals ? '总决赛' : `${getTeamName(STATE.careerTeam)}${mySeed ? ' · 第' + mySeed + '种子' : ''}`) : ''}</div>
   </div>`;
   
   // ===== 当前轮次内容 =====
@@ -6967,22 +6921,12 @@ function renderPlayoffBracketUI() {
           <div class="bv-s-team ${wTeam === highTeam ? 'bv-winner' : 'bv-loser'}${highTeam === STATE.careerTeam ? ' bv-s-gold' : ''}"><span class="bv-s-name">${getTeamLogo(highTeam, 16)} ${getTeamName(highTeam)}</span>${wTeam === highTeam ? '<span style="font-size:11px;color:var(--green);margin-left:4px;">W</span>' : ''}</div>
           <div class="bv-s-team ${wTeam === lowTeam ? 'bv-winner' : 'bv-loser'}${lowTeam === STATE.careerTeam ? ' bv-s-gold' : ''}"><span class="bv-s-name">${getTeamLogo(lowTeam, 16)} ${getTeamName(lowTeam)}</span>${wTeam === lowTeam ? '<span style="font-size:11px;color:var(--green);margin-left:4px;">W</span>' : ''}</div>
         </div>`;
-        if (highTeam === STATE.careerTeam && wTeam === highTeam) {
-          h += `<div style="text-align:center;font-size:12px;color:var(--gold);font-weight:700;padding:2px 0;">🎉 晋级！</div>`;
-        } else if (lowTeam === STATE.careerTeam && wTeam === lowTeam) {
-          h += `<div style="text-align:center;font-size:12px;color:var(--gold);font-weight:700;padding:2px 0;">🎉 晋级！</div>`;
-        } else if (highTeam === STATE.careerTeam || lowTeam === STATE.careerTeam) {
-          h += `<div style="text-align:center;font-size:12px;color:var(--red);padding:2px 0;">❌ 淘汰</div>`;
+        if (highTeam === STATE.careerTeam || lowTeam === STATE.careerTeam) {
+          const outcome = label === '9vs10'
+            ? (wTeam === STATE.careerTeam ? '进入败者组决赛' : '淘汰')
+            : (wTeam === STATE.careerTeam ? '晋级季后赛' : label === '7vs8' ? '进入败者组决赛' : '淘汰');
+          h += `<div style="text-align:center;font-size:12px;padding:2px 0;">${outcome}</div>`;
         }
-      } else {
-        h += `<div class="bv-s-matchup" style="cursor:default;">
-          <div class="bv-s-team ${highTeam === STATE.careerTeam ? 'bv-s-gold' : ''}"><span class="bv-s-name">${getTeamLogo(highTeam, 16)} ${getTeamName(highTeam)}</span></div>
-          <div style="text-align:center;font-size:13px;font-weight:700;color:var(--text-dim);padding:4px 0;">VS</div>
-          <div class="bv-s-team ${lowTeam === STATE.careerTeam ? 'bv-s-gold' : ''}"><span class="bv-s-name">${getTeamLogo(lowTeam, 16)} ${getTeamName(lowTeam)}</span></div>
-        </div>`;
-        // 根据label决定模拟哪场
-        const gameId = label === '7vs8' ? 'A' : (label === '9vs10' ? 'B' : 'C');
-        h += `<button class="bv-s-btn" onclick="simPlayInGame('${gameId}')" style="margin-top:6px;">▶ 模拟${label}</button>`;
       }
       
       h += `</div>`;
@@ -7019,7 +6963,7 @@ function renderPlayoffBracketUI() {
           <div class="bv-s-team ${topIsWinner ? 'bv-winner' : 'bv-loser'}${topTeam === STATE.careerTeam ? ' bv-s-gold' : ''}"><span class="bv-seed ${topIsWinner ? 'bv-seed-w' : ''}">${topSeed}</span><span class="bv-s-name">${getTeamLogo(topTeam, 16)} ${getTeamName(topTeam)}</span><span class="bv-s-score ${topIsWinner ? 'bv-sc-w' : ''}">${tScore}</span></div>
           <div class="bv-s-team ${topIsWinner ? 'bv-loser' : 'bv-winner'}${botTeam === STATE.careerTeam ? ' bv-s-gold' : ''}"><span class="bv-seed ${topIsWinner ? '' : 'bv-seed-w'}">${botSeed}</span><span class="bv-s-name">${getTeamLogo(botTeam, 16)} ${getTeamName(botTeam)}</span><span class="bv-s-score ${topIsWinner ? '' : 'bv-sc-w'}">${bScore}</span></div>
         </div>`;
-      } else if (isMySeries && !isOtherConf) {
+      } else if (isMySeries && !isOtherConf && !STATE.season.playoffsDone && teamA && teamB) {
         const opp = STATE.careerTeam === topTeam ? botTeam : topTeam;
         h += `<div class="bv-s-matchup" style="cursor:default;">
           <div class="bv-s-team bv-w bv-s-user bv-s-gold"><span class="bv-seed bv-seed-my">${getSeedOf(activeBracket.teams, STATE.careerTeam)}</span><span class="bv-s-name">${getTeamLogo(STATE.careerTeam, 16)} ${getTeamName(STATE.careerTeam)}</span><span class="bv-s-badge">你</span></div>
@@ -7027,7 +6971,7 @@ function renderPlayoffBracketUI() {
         </div>`;
         h += `<div style="display:flex;gap:6px;margin-top:6px;">
           <button class="bv-s-btn" style="flex:1;margin:0;" onclick="showPlayoffMatchupPreview('${STATE.careerTeam}', '${opp}')">👥 阵容评分</button>
-          <button class="bv-s-btn" style="flex:1;margin:0;" onclick="this.disabled=true;simPlayoffSeries(${r}, ${idx})">${series.progress ? '▶ 继续系列赛' : r === 2 ? '🏆 开始分区决赛' : r === 3 ? '🏆 开始总决赛' : '▶ 开始系列赛'}</button>
+          <button class="bv-s-btn" style="flex:1;margin:0;" ${activePlayoffSeries?.season === STATE.season ? 'disabled' : ''} onclick="this.disabled=true;simPlayoffSeries(${r}, ${idx})">${series.progress ? '▶ 继续系列赛' : r === 2 ? '🏆 开始分区决赛' : r === 3 ? '🏆 开始总决赛' : '▶ 开始系列赛'}</button>
         </div>`;
       } else {
         h += `<div class="bv-s-matchup" style="cursor:default;">
@@ -7078,11 +7022,11 @@ function renderPlayoffBracketUI() {
 function navigatePlayoffRound(dir) {
   
   // 动态计算总轮数（含附加赛）
-  const pi = STATE.season.playInState;
   const viewConf = STATE.season._viewConf;
   const myConf = STATE.season.playoffBracket?.conf;
+  if (!myConf) return;
   const isViewingOther = viewConf && viewConf !== myConf;
-  const hasPlayIn = !!(pi && pi.seed7 && !isViewingOther);
+  const hasPlayIn = Boolean((isViewingOther ? STATE.season.otherPlayInState : STATE.season.playInState)?.gameCResult);
   const totalRounds = 4 + (hasPlayIn ? 1 : 0);
   const next = (STATE.season._playoffRound || 0) + dir;
   if (next < 0 || next >= totalRounds) return;
@@ -7092,7 +7036,12 @@ function navigatePlayoffRound(dir) {
 
 /** 切换查看的分区 */
 function switchPlayoffConf(conf) {
-  
+  if (!STATE.season.playoffBracket) return;
+  if (conf !== STATE.season._viewConf) {
+    const previous = STATE.season._playoffRound;
+    STATE.season._playoffRound = STATE.season._otherPlayoffRound;
+    STATE.season._otherPlayoffRound = previous;
+  }
   STATE.season._viewConf = conf;
   renderPlayoffBracketUI();
 }
@@ -7225,6 +7174,13 @@ function savePlayoffSeriesProgress(round, seriesIdx, winsA, winsB, seriesGames, 
 function simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, gameNum, winsA, winsB, seriesGames, userGameStats, roundName, onDone, runSeason) {
   runSeason = runSeason || STATE.season;
   if (STATE.season !== runSeason) return;
+  if (homepageExitPromise) {
+    var pendingArgs = arguments;
+    homepageExitPromise.then(function() {
+      if (STATE.season === runSeason) simOnePlayoffGame.apply(null, pendingArgs);
+    });
+    return;
+  }
   var settled = false;
   if (winsA >= 4 || winsB >= 4 || gameNum >= 7) {
     onDone(winsA, winsB, seriesGames, userGameStats);
@@ -7254,7 +7210,7 @@ function simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, gameNum, 
         skipEv.injuryGamesLeft--;
         if (skipEv.injuryGamesLeft === 0) skipEv.injuryReturnNextGame = true;
       }
-      var skipResult = simulateGameNew(teamA, teamB, seedBonus, userDebuff, { teamAHome:seriesGame.teamAHome, isPlayoff:true });
+      var skipResult = simulateGameNew(teamA, teamB, seedBonus, userDebuff, { teamAHome:seriesGame.teamAHome, isPlayoff:true, userOut:true });
       const skipWon = skipResult.won;
       const skipNewWinsA = winsA + (skipWon ? 1 : 0);
       const skipNewWinsB = winsB + (skipWon ? 0 : 1);
@@ -7288,7 +7244,7 @@ function simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, gameNum, 
       const hurtWon = hurtResult.won;
       const hurtNewWinsA = winsA + (hurtWon ? 1 : 0);
       const hurtNewWinsB = winsB + (hurtWon ? 0 : 1);
-      const hurtStats = scaleHurtStats(generatePlayerStatsNew(buildHurtAttrs(STATE.attrs, severity), hurtResult, true), severity);
+      const hurtStats = generatePlayerStatsNew(buildHurtAttrs(STATE.attrs, severity), hurtResult, true, severity);
       userGameStats.push(hurtStats);
       const poH = STATE.season.playoffStats;
       poH.pts += hurtStats.pts; poH.reb += hurtStats.reb; poH.ast += hurtStats.ast;
@@ -7368,8 +7324,9 @@ function simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, gameNum, 
       PP_CAREER_EVENTS.matchKey(teamB, { isPlayoff:true, title:roundName + ' G' + (gameNum + 1) }), gameEntry.myStats, gameResult, { isPlayoff:true });
     if (gameResult.careerMatchPlanReview) gameEntry.careerMatchPlanReview = gameResult.careerMatchPlanReview;
     if (isMySeries && !legendImmune) savePlayoffSeriesProgress(round,seriesIdx,newWinsA,newWinsB,seriesGames,userGameStats);
-    var continueAfterGamePanel = function() { setTimeout(function() {
+    var continueAfterGamePanel = function() { setTimeout(function continueNextPlayoffGame() {
       if (STATE.season !== runSeason) return;
+      if (homepageExitPromise) { homepageExitPromise.then(continueNextPlayoffGame); return; }
       if (isMySeries && !legendImmune) {
         try {
           var poEvData = checkRandomEvents({ opponent: teamB, isWin: won, day: 0, simulated: true }, { won: won, scoreA: finalA, scoreB: finalB }, gameEntry.myStats || null);
@@ -7413,15 +7370,21 @@ function simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, gameNum, 
 }
 
 /** 主要入口：模拟季后赛系列赛（用户系列赛一场一场弹） */
+var activePlayoffSeries = null;
 function simPlayoffSeries(round, seriesIdx) {
   trackEvent({act:"click",blk:"BMC098",pos:"TC12",label:"开始系列赛"});
-  const bracket = STATE.season.playoffBracket;
-  if (!bracket) return;
-  
+  const season = STATE.season;
+  const bracket = season?.playoffBracket;
+  if (!bracket || !season.isPlayoffs || season.playoffsDone || homepageExitPromise ||
+      season.schedule?.some(game => !game.simulated)) return;
+  const seed = getConferenceSeed(STATE.careerTeam);
+  if (seed >= 7 && seed <= 10 && !season.playInState?.gameCResult && !hasRecordedPlayoffSeries(bracket)) return;
+
   const series = bracket.rounds[round]?.[seriesIdx];
-  if (!series || series.winner) return;
+  if (!series?.high?.team || !series?.low?.team || series.winner || activePlayoffSeries?.season === season) return;
   
-  const isMySeries = series.high?.team === STATE.careerTeam || series.low?.team === STATE.careerTeam;
+  const isMySeries = series.high.team === STATE.careerTeam || series.low.team === STATE.careerTeam;
+  if (!isMySeries) return;
   if (isMySeries && STATE.season) STATE.season._skipLiveSeries = false;
   
   let teamA, teamB;
@@ -7449,7 +7412,11 @@ function simPlayoffSeries(round, seriesIdx) {
   
   // 已结算的场次随系列赛保存，读档从下一场继续。
   var progress = series.progress || { winsA:0,winsB:0,seriesGames:[],userGameStats:[] };
+  const current = activePlayoffSeries = {season,series};
+  try {
   simOnePlayoffGame(round, seriesIdx, teamA, teamB, isMySeries, progress.seriesGames.length, progress.winsA, progress.winsB, progress.seriesGames, progress.userGameStats, roundName, (winsA, winsB, seriesGames, userGameStats) => {
+    if (activePlayoffSeries !== current || STATE.season !== season) return;
+    activePlayoffSeries = null;
     // ===== 系列赛结束 =====
     const aWon = winsA >= 4;
     const winner = aWon ? teamA : teamB;
@@ -7542,7 +7509,7 @@ function simPlayoffSeries(round, seriesIdx) {
     // ★ 分区决赛完成 → 先设置总决赛 (第3轮) 对阵（在用户跳转前执行）
     if (round === 2 && allDone) {
       const otherBracket = STATE.season.otherBracket;
-      bracket.otherConfChampion = otherBracket?.confChampion || simOtherConference(bracket.conf === 'EAST' ? 'WEST' : 'EAST');
+      bracket.otherConfChampion = autoSimConferenceBracket(otherBracket);
       const finalsRound = bracket.rounds[3];
       if (finalsRound && finalsRound[0] === null) {
         finalsRound[0] = {
@@ -7572,7 +7539,10 @@ function simPlayoffSeries(round, seriesIdx) {
             STATE.season.awards.push({ act: 'fmvp', label: '👑 总决赛MVP', winner: getHupuDisplayName(), winnerEN: '', team: STATE.careerTeam, isUser: true });
           }
           if (typeof autoSaveGame === 'function') autoSaveGame();
-          setTimeout(function() {
+          var championshipSeason = STATE.season;
+          setTimeout(function celebrateChampionship() {
+            if (STATE.season !== championshipSeason) return;
+            if (homepageExitPromise) { homepageExitPromise.then(celebrateChampionship); return; }
             showChampionshipCelebration(function() {
               if (typeof prepareLegendChallengeAfterChampion === 'function') prepareLegendChallengeAfterChampion();
               if (typeof maybeOfferLegendChallenge === 'function') {
@@ -7599,42 +7569,13 @@ function simPlayoffSeries(round, seriesIdx) {
     }
     
     renderPlayoffBracketUI();
-  });
-}
-/** 模拟另一分区的季后赛，返回冠军球队（使用NBA标准对阵：1v8/4v5/2v7/3v6） */
-function simOtherConference(conf) {
-  const sorted = getConferenceSorted(conf);
-  const teams = sorted.slice(0, 8).map(t => t.team);
-  if (teams.length < 8) return teams[0] || '';
-  
-  // NBA标准对阵：1v8, 2v7, 3v6, 4v5（种子顺序）
-  const bracketOrder = [0, 7, 1, 6, 2, 5, 3, 4];
-  let roundTeams = bracketOrder.map(i => teams[i]);
-  
-  // 3轮7场4胜
-  const simSeries = (tA, tB) => {
-    const pA = calcTeamPowerWithPlayer(tA);
-    const pB = calcTeamPowerWithPlayer(tB);
-    let wA = 0, wB = 0;
-    for (let g = 0; g < 7 && wA < 4 && wB < 4; g++) {
-      const sA = Math.round(pA.offense * (0.5 + rngNext() * 0.5) + pA.defense * 0.3);
-      const sB = Math.round(pB.offense * (0.5 + rngNext() * 0.5) + pB.defense * 0.3);
-      if ((g < 4 ? sA + 3 : sA) >= (g < 4 ? sB : sB + 3)) wA++; else wB++;
-    }
-    return wA >= 4 ? tA : tB;
-  };
-  
-  for (let r = 0; r < 3; r++) {
-    const winners = [];
-    for (let i = 0; i < roundTeams.length; i += 2) {
-      if (i + 1 >= roundTeams.length) { winners.push(roundTeams[i]); break; }
-      winners.push(simSeries(roundTeams[i], roundTeams[i + 1]));
-    }
-    roundTeams = winners;
+    });
+  } catch (error) {
+    if (current === activePlayoffSeries) activePlayoffSeries = null;
+    renderPlayoffBracketUI();
+    throw error;
   }
-  return roundTeams[0];
 }
-
 function getPlayoffExitRoundLabel(round) {
   return ['首轮', '次轮', '分区决赛', '总决赛'][round] || '季后赛';
 }
@@ -7998,6 +7939,31 @@ function showPlayoffGamePopup(round, seriesIdx, gameIdx) {
 }
 
 // ==================== 赛季统一结果页 ====================
+function renderSeasonRecap() {
+  const c = STATE.career, games = STATE.season.games || [], notes = [];
+  const training = c.trainingRecap;
+  const seasonNumber = c.seasonCount + (STATE._careerSaved ? 0 : 1);
+  if (training && training.season === seasonNumber) {
+    const gains = ATTR_KEYS.filter(k => training.gains?.[k] > 0).map(k => attrCN(k) + ' +' + training.gains[k]);
+    if (gains.length) notes.push('训练营 · ' + gains.join('，'));
+  }
+  const played = games.filter(g => g.stats && g.result?.rotation);
+  if (played.length) {
+    const starts = played.filter(g => g.result.rotation.starter).length;
+    const avg = sample => (sample.reduce((n,g) => n + g.stats.mins,0) / sample.length).toFixed(1);
+    notes.push('轮换 · 有记录的 ' + played.length + ' 场中首发 ' + starts + ' 场' +
+      (played.length >= 10 ? '，前五场场均 ' + avg(played.slice(0,5)) + ' 分钟，近五场 ' + avg(played.slice(-5)) + ' 分钟' : ''));
+  }
+  const lastTask = games.filter(g => g.result?.assignment).pop();
+  if (lastTask) notes.push('最近安排 · ' + lastTask.result.assignment);
+  if (Number.isInteger(c.contract) && c.contract > 0) {
+    notes.push('合同 · ' + getTeamName(STATE.careerTeam) +
+      (c.contract === 1 ? '，本季到期，休赛期可选择新合约' : '，本季结束后还剩 ' + (c.contract - 1) + ' 年'));
+  }
+  return notes.length ? '<div class="sr-section"><div class="sr-section-title">这一季的变化</div>' +
+    notes.map(note => '<p class="season-recap">' + escapeCareerArchiveHtml(note) + '</p>').join('') + '</div>' : '';
+}
+
 function showSeasonResults() {
   trackEvent({act:"click",blk:"BMC098",pos:"TC13",label:"查看赛季总结"});
   // 安全检查：防止赛季未初始化时访问异常
@@ -8005,6 +7971,7 @@ function showSeasonResults() {
     showScreen('screen-menu');
     return;
   }
+  if (!isSeasonFinished()) return;
   var leagueFinale = typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.ensureLeagueFinale
     ? PP_SEASON_REPORT.ensureLeagueFinale() : null;
   var legacyPreview = typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.calculateLegacyScorePreview
@@ -8100,6 +8067,7 @@ function showSeasonResults() {
       </div>
 
       ${playoffStatsHtml}
+      ${renderSeasonRecap()}
 
       ${typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.renderLeagueFinaleCard ? PP_SEASON_REPORT.renderLeagueFinaleCard(leagueFinale) : ''}
 
@@ -8123,8 +8091,11 @@ function showSeasonResults() {
 // ==================== My Card（实时数据面板）====================
 function isSeasonFinished() {
   var s = STATE.season;
-  return !!s && (!s.schedule || !s.schedule.some(function(game) { return !game.simulated; }))
-    && (!s.isPlayoffs || !!s.playoffsDone);
+  if (!s || s.schedule?.some(game => !game.simulated)) return false;
+  if (s.playoffsDone || s.leagueFinale?.complete || STATE._careerSaved) return true;
+  if (s.playInState?.isEliminated && !hasRecordedPlayoffSeries(s.playoffBracket)) return true;
+  if (s.isPlayoffs) return false;
+  return !s.schedule?.length || !STATE.careerTeam || getConferenceSeed(STATE.careerTeam) > 10;
 }
 
 function showMyCard() {
@@ -8283,10 +8254,39 @@ function showCareerStats(tab) {
 }
 
 // 赛季进行中先自动保存，回到主页后可以「继续生涯」；建球员和选秀阶段还没有存档，离开前先确认。
+var homepageExitPromise = null;
 function exitToHomepage() {
+  if (homepageExitPromise) return homepageExitPromise;
   var career = STATE.career;
-  if (career && !career.retired && STATE.season && Array.isArray(STATE.season.schedule) && STATE.season.schedule.length) {
-    return Promise.resolve(autoSaveGame()).then(initGame);
+  var season = STATE.season;
+  if (career && career.retired && STATE._pendingCareerArchive) return Promise.resolve(false);
+  if (career && !career.retired && season && Array.isArray(season.schedule) && season.schedule.length) {
+    // 保存压缩期间停住赛程与页面操作，避免快照之后又产生未保存的进度。
+    if (!season.isPlayoffs) {
+      season.simulationPaused = true;
+      season.pauseAfterNextGame = false;
+      refreshSeasonSimulationControls();
+    }
+    var app = document.getElementById('app'), wasInert = app && app.inert;
+    if (app) app.inert = true;
+    homepageExitPromise = Promise.resolve().then(autoSaveGame).then(function(saved) {
+      if (saved !== true) {
+        showManualSaveToast(saveConflictCareer === career ? SAVE_CONFLICT_MESSAGE : '保存失败，已保留当前进度，请稍后再试。');
+        return false;
+      }
+      if (STATE.career !== career || STATE.season !== season) return false;
+      initGame();
+      return true;
+    }, function(error) {
+      console.error('[Save] 返回主页前保存失败:', error);
+      showManualSaveToast('保存失败，已保留当前进度，请稍后再试。');
+      return false;
+    }).finally(function() {
+      homepageExitPromise = null;
+      if (app) app.inert = wasInert;
+      if (regularSeasonRun && regularSeasonRun.season === season && regularSeasonRun.waiting) regularSeasonRun.next();
+    });
+    return homepageExitPromise;
   }
   var active = (document.querySelector('.screen.active') || {}).id;
   if (!(career && career.retired) && active !== 'screen-character' && !window.confirm('还没有存档，返回主页会放弃当前进度。确定返回吗？')) return;
@@ -8914,7 +8914,8 @@ function beginOffseason() {
     renderTrainingCamp();
     return;
   }
-  // 本季临时状态到此结束；从现在起写入的休赛期选择将完整带入下一季。
+  // 休赛期的新选择留给下季，年度结算继续使用刚结束赛季的状态。
+  STATE.season._endingLongevityContext = getCurrentPlayerLongevityContext();
   clearSeasonModsForNewOffseason();
   c.offseasonEventSeason = seasonKey;
   STATE._offseasonQueue = buildBranchEventQueue('offseason').map(function(ev) { return ev.id; });
@@ -14694,7 +14695,26 @@ function renderTrainingCamp() {
 // 现役与传奇分别保留一个自动存档，互不覆盖。旧版存档继续沿用第一个键。
 var MANUAL_SAVE_KEYS = ['lenf_auto_slot', 'lenf_legend_auto_slot'];
 var MANUAL_SAVE_META = {};
+var SAVE_SLOT_BASES = [null, null];
 var SAVE_WRITE_CHAIN = Promise.resolve();
+var SAVE_CONFLICT_MESSAGE = '存档已在另一个标签页更新，请从最新存档继续。';
+var saveConflictCareer = null;
+
+function withCareerStorageLock(operation) {
+  var locks = typeof navigator !== 'undefined' && navigator.locks;
+  return locks ? locks.request('perfect-player-career-storage', operation) : operation();
+}
+
+function saveSlotValue(raw) {
+  return raw == null || raw === '' ? null : (typeof raw === 'string' ? raw : JSON.stringify(raw));
+}
+
+async function requireUnchangedSaveSlot(slot, expected) {
+  if (saveSlotValue(await storageGet(MANUAL_SAVE_KEYS[slot - 1])) === expected) return;
+  var error = new Error(SAVE_CONFLICT_MESSAGE);
+  error.name = 'SaveConflictError';
+  throw error;
+}
 
 function getManualSaveSummary(slot) {
   return MANUAL_SAVE_META[slot] || null;
@@ -14704,7 +14724,8 @@ function storageGet(key) {
   // 局内模拟实验室等独立页面没有存档层，这里的 Storage 是浏览器自带接口。
   if (typeof Storage.waitForReady !== 'function') return Promise.resolve(null);
   return Storage.waitForReady().then(function() {
-    return Storage.getValue(key);
+    // 生涯写入前必须区分空槽和读取失败。
+    return window.ColorboxAI?.storage ? window.ColorboxAI.storage.getValue(key) : Storage.getValue(key);
   });
 }
 
@@ -14720,6 +14741,7 @@ function refreshManualSaveMeta() {
   return Promise.all(MANUAL_SAVE_KEYS.map(function(key) { return storageGet(key); })).then(function(rows) {
     rows.forEach(function(raw, idx) {
       var slot = idx + 1;
+      if (!STATE.careerTeam) SAVE_SLOT_BASES[idx] = saveSlotValue(raw);
       if (raw == null || raw === '') { MANUAL_SAVE_META[slot] = null; return; }
       var data = null;
       try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch(e) {}
@@ -14763,6 +14785,7 @@ function buildManualSaveSnapshot() {
   }
   return {
     v: 2,
+    revision: generateGameId(),
     savedAt: Date.now(),
     label: (STATE.career ? '第' + (STATE.career.seasonCount + 1) + '赛季 · ' + STATE.career.currentAge + '岁' : '未开始'),
     screen: (document.querySelector('.screen.active') || {}).id || '',
@@ -14819,7 +14842,7 @@ function decompressText(b64) {
   });
 }
 
-async function persistSaveSnapshot(slot, snap, raw) {
+async function persistSaveSnapshot(slot, snap, raw, career) {
   var stored = raw;
   if (typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined') {
     try {
@@ -14829,13 +14852,20 @@ async function persistSaveSnapshot(slot, snap, raw) {
       // 压缩失败仍保存原始快照，写入失败则交给调用方报告。
     }
   }
-  await storageSet(MANUAL_SAVE_KEYS[slot - 1], stored);
-  MANUAL_SAVE_META[slot] = { label: snap.label, savedAt: snap.savedAt, mode: snap.state.mode || 'current' };
+  return withCareerStorageLock(async function() {
+    if (STATE.gameId !== snap.state.gameId || STATE.career !== career) throw new Error('当前生涯已切换');
+    await requireUnchangedSaveSlot(slot, SAVE_SLOT_BASES[slot - 1]);
+    await storageSet(MANUAL_SAVE_KEYS[slot - 1], stored);
+    SAVE_SLOT_BASES[slot - 1] = stored;
+    MANUAL_SAVE_META[slot] = { label: snap.label, savedAt: snap.savedAt, mode: snap.state.mode || 'current' };
+    return stored;
+  });
 }
 
 function queueSaveSnapshot(slot, snap) {
   var raw = JSON.stringify(snap);
-  function persist() { return persistSaveSnapshot(slot, snap, raw); }
+  var career = STATE.career;
+  function persist() { return persistSaveSnapshot(slot, snap, raw, career); }
   // 自动与手动保存共用队列，快照在请求时确定，压缩和写入按请求顺序完成。
   SAVE_WRITE_CHAIN = SAVE_WRITE_CHAIN.then(persist, persist);
   return SAVE_WRITE_CHAIN;
@@ -14872,125 +14902,208 @@ function autoSaveGame() {
   }
   var slot = STATE.mode === 'legend' ? 2 : 1;
   return queueSaveSnapshot(slot, snap).then(function() {
+    if (saveConflictCareer === c) saveConflictCareer = null;
     refreshContinueActivityButton();
     return true;
   }, function(e) {
+    if (e.name === 'SaveConflictError' && STATE.career === c) {
+      saveConflictCareer = c;
+      showManualSaveToast(e.message);
+    }
     console.error('[Save] 自动保存失败:', e);
     return false;
   });
 }
 
-function manualLoadGame(slot) {
-  // 点下恢复时，先等此前请求的保存完成。
-  return SAVE_WRITE_CHAIN.then(function() {}, function() {}).then(function() {
-    return storageGet(MANUAL_SAVE_KEYS[slot - 1]);
-  }).then(function(raw) {
-    if (raw == null || raw === '') {
-      showManualSaveToast('暂无自动存档');
-      return;
-    }
-    var data;
-    try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch(e) { showManualSaveToast('自动存档损坏'); return; }
-    function restoreJson(text) {
-      var snap;
-      try { snap = JSON.parse(text); } catch(e) { showManualSaveToast('自动存档损坏'); return; }
-      if (!snap || !snap.state) { showManualSaveToast('自动存档损坏'); return; }
-      try {
-        // STATE 与 NBA2K_DATA 是 const，只能原地清空后填充，保证所有引用仍然有效
-        Object.keys(STATE).forEach(function(k) { delete STATE[k]; });
-        regularSeasonRun = null;
-        if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.resetTransient();
-        resetBranchEventTransient();
-        Object.assign(STATE, snap.state);
-        if (window.PP_FX && PP_FX.freezeLegacySnapshot) PP_FX.freezeLegacySnapshot(STATE, true);
-        getNextSeasonMods();
-        normalizeSavedBranchEvents();
-        if (window.PP_MOD_V4 && STATE.careerTeam) PP_MOD_V4.setTeamSystem((STATE.teamSystems || {})[STATE.careerTeam] || 'balanced');
-        if (typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.normalizeLoadedState) PP_SEASON_REPORT.normalizeLoadedState(STATE);
-        if (typeof PP_SKILLS !== 'undefined' && PP_SKILLS.ensureSkillState) PP_SKILLS.ensureSkillState();
-        // 旧存档没有模拟广告计数和当前抽取快照时，按新规则补齐默认值。
-        if (STATE._mockAdRerollsLeft == null) STATE._mockAdRerollsLeft = 3;
-        if (!Array.isArray(STATE._drawPlayers)) STATE._drawPlayers = [];
-        if (STATE.season && STATE.season._processedDays && !(STATE.season._processedDays instanceof Set)) {
-          STATE.season._processedDays = new Set((Array.isArray(STATE.season._processedDays) ? STATE.season._processedDays : []).map(Number));
-        }
-        closeRemovedAllStarStoryBranch();
-        if (snap.league && typeof NBA2K_DATA !== 'undefined') {
-          var savedTeams = snap.leagueTeams || Object.keys(snap.league).filter(function(team) { return Array.isArray(snap.league[team]) && snap.league[team].length > 0; });
-          NBA2K_TEAMS.splice.apply(NBA2K_TEAMS,[0,NBA2K_TEAMS.length].concat(savedTeams));
-          Object.keys(NBA2K_DATA).forEach(function(k) { delete NBA2K_DATA[k]; });
-          Object.assign(NBA2K_DATA, snap.league);
-          if (typeof applyCurrentPlayerChineseDisplayFixes === 'function') applyCurrentPlayerChineseDisplayFixes();
-        }
-        // V7：旧传奇存档沿用单位置数据时，读档后按对应年代名单补齐真实副位置。
-        if (STATE.mode === 'legend' && typeof repairLegendEraPositions === 'function') repairLegendEraPositions(STATE.eraStart);
-        _rngState = snap.rng || null;
-        _playerAges = snap.ages || {};
-        _playerGenes = snap.genes || {};
-        // V5：旧离线存档可能因 file:// 无法读取 JSON 而把库里等球星误判为 28 岁。
-        // 合并随页面加载的权威年龄表，并只向上修复明显偏小的现实球员年龄。
-        mergeBundledPlayerAgeRows();
-        repairLeagueAgesFromBundledData();
-        if (snap.rookieState) {
-          _starRookieQueue = JSON.parse(JSON.stringify(snap.rookieState.starQueue || []));
-          _usedRookieCandidateNames = Object.assign({}, snap.rookieState.usedCandidateNames || {});
-          _rookieNameSeq = snap.rookieState.rookieNameSeq || 0;
-        }
-        if (snap.hupuUser) {
-          HUPU_USER.nickname = snap.hupuUser.nickname || HUPU_USER.nickname;
-          HUPU_USER.avatar = snap.hupuUser.avatar || HUPU_USER.avatar;
-          HUPU_USER.isLogin = !!snap.hupuUser.isLogin;
-          HUPU_USER.source = snap.hupuUser.source || HUPU_USER.source;
-        }
-        ['roster-authority-modal','user-recruitment-modal','team-system-modal','league-intel-modal','offseason-result-modal','player-retirement-choice', 'contract-modal', 'contract-retirement-choice', 'legacy-modal', 'countdown-legacy-modal', 'countdown-legacy-result-modal', 'load-menu-modal', 'playoff-game-data-panel'].forEach(function(id) {
-          var el = document.getElementById(id);
-          if (el) el.remove();
-        });
-        // 旧存档里带着阵容缓存，读回来的是球员副本；清掉后按刚恢复的联盟名单重新计算。
-        clearLineupCache();
-        renderAfterSaveLoad(snap.screen);
-        renderMenuSavePanel();
-        showManualSaveToast('已恢复上局游戏');
-      } catch(e) {
-        showManualSaveToast('读档失败：' + e.message);
-      }
-    }
-    if (data && data.c === 1 && typeof data.d === 'string') {
-      if (typeof DecompressionStream === 'undefined') {
-        showManualSaveToast('当前浏览器不支持压缩存档');
-        return;
-      }
-      MANUAL_SAVE_META[slot] = { label: data.label || '', savedAt: data.savedAt || 0 };
-      return decompressText(data.d).then(restoreJson, function() {
-        showManualSaveToast('自动存档解压失败');
-      });
-    } else {
-      restoreJson(typeof raw === 'string' ? raw : JSON.stringify(raw));
-    }
-  });
+function replaceSaveObject(target, values) {
+  Object.keys(target).forEach(function(key) { delete target[key]; });
+  Object.assign(target, values);
 }
 
-function manualClearSave(slot) {
-  var key = MANUAL_SAVE_KEYS[slot - 1];
-  storageGet(key).then(function(raw) {
+function validateSaveSnapshot(snap) {
+  function isRecord(value) { return value && typeof value === 'object' && !Array.isArray(value); }
+  var state = snap && snap.state;
+  if (!isRecord(state) || !isRecord(state.career) || !isRecord(state.season) || !isRecord(state.attrs)
+      || (snap.league != null && !isRecord(snap.league)) || (snap.leagueTeams != null && !Array.isArray(snap.leagueTeams))) {
+    throw new Error('自动存档损坏');
+  }
+  if (state._offseasonQueue != null) {
+    if (!Array.isArray(state._offseasonQueue)) throw new Error('休赛期剧情队列损坏');
+    for (var event of state._offseasonQueue.slice(state._offseasonEventIdx || 0)) {
+      var id = typeof event === 'string' ? event : event?.id;
+      if (!id || (!isRemovedBranchEvent({id:id}) && !getBranchEventById(id))) {
+        throw new Error('休赛期剧情未找到：' + (id || '编号缺失'));
+      }
+    }
+  }
+  var eventId = state._seasonBranchEventId || (state._seasonBranchEvent && state._seasonBranchEvent.id);
+  if (eventId && !isRemovedBranchEvent({ id: eventId }) && !getBranchEventById(eventId)) {
+    throw new Error('赛季剧情未找到：' + eventId);
+  }
+}
+
+function restoreSaveSnapshot(slot, raw, snap) {
+  // 保留进行中生涯和名单的对象引用，失败时原样恢复。
+  var previousState = Object.assign({}, STATE);
+  var previousLeague = Object.assign({}, NBA2K_DATA);
+  var previousTeams = NBA2K_TEAMS.slice();
+  var previousUser = Object.assign({}, HUPU_USER);
+  var previousRng = _rngState, previousAges = _playerAges, previousGenes = _playerGenes;
+  var previousRookies = _starRookieQueue, previousUsedNames = _usedRookieCandidateNames, previousRookieSeq = _rookieNameSeq;
+  var previousSaveBase = SAVE_SLOT_BASES[slot - 1];
+  var previousRun = regularSeasonRun, previousBranchDone = seasonBranchDone, previousOffseasonDone = offseasonResultDone;
+  var previousScreen = document.querySelector('.screen.active');
+  var previousMatch = window.careerPreparedGame, previousCoach = window.careerCoachResume;
+  var oldModals = ['career-decision-modal','career-pregame-modal','career-coach-modal','career-feedback-modal',
+    'career-influence-modal','season-game-review','pp-load-failure-toast', 'season-branch-modal', 'season-branch-result-modal', 'offseason-event-modal', 'offseason-result-modal',
+    'roster-authority-modal', 'user-recruitment-modal', 'team-system-modal', 'league-intel-modal', 'player-retirement-choice',
+    'contract-modal', 'contract-retirement-choice', 'legacy-modal', 'countdown-legacy-modal', 'countdown-legacy-result-modal',
+    'load-menu-modal', 'playoff-game-data-panel', 'career-archive-pending-modal'].map(function(id) { return document.getElementById(id); }).filter(Boolean);
+  try {
+    replaceSaveObject(STATE, snap.state);
+    if (!STATE.gameId) STATE.gameId = generateGameId();
+    if (window.PP_FX && PP_FX.freezeLegacySnapshot) PP_FX.freezeLegacySnapshot(STATE, true);
+    getNextSeasonMods();
+    normalizeSavedBranchEvents();
+    if (window.PP_MOD_V4 && STATE.careerTeam) PP_MOD_V4.setTeamSystem((STATE.teamSystems || {})[STATE.careerTeam] || 'balanced');
+    if (typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.normalizeLoadedState) PP_SEASON_REPORT.normalizeLoadedState(STATE);
+    if (typeof PP_SKILLS !== 'undefined' && PP_SKILLS.ensureSkillState) PP_SKILLS.ensureSkillState();
+    // 旧存档没有模拟广告计数和当前抽取快照时，按新规则补齐默认值。
+    if (STATE._mockAdRerollsLeft == null) STATE._mockAdRerollsLeft = 3;
+    if (!Array.isArray(STATE._drawPlayers)) STATE._drawPlayers = [];
+    if (STATE.season && STATE.season._processedDays && !(STATE.season._processedDays instanceof Set)) {
+      STATE.season._processedDays = new Set((Array.isArray(STATE.season._processedDays) ? STATE.season._processedDays : []).map(Number));
+    }
+    closeRemovedAllStarStoryBranch();
+    if (snap.league) {
+      var savedTeams = snap.leagueTeams || Object.keys(snap.league).filter(function(team) { return Array.isArray(snap.league[team]) && snap.league[team].length > 0; });
+      NBA2K_TEAMS.splice.apply(NBA2K_TEAMS,[0,NBA2K_TEAMS.length].concat(savedTeams));
+      Object.keys(NBA2K_DATA).forEach(function(k) { delete NBA2K_DATA[k]; });
+      Object.assign(NBA2K_DATA, snap.league);
+      if (typeof applyCurrentPlayerChineseDisplayFixes === 'function') applyCurrentPlayerChineseDisplayFixes();
+    } else {
+      // 旧档可沿用当前名单。修复年龄及位置时先使用副本，以便恢复失败时保留原名单。
+      replaceSaveObject(NBA2K_DATA, JSON.parse(JSON.stringify(NBA2K_DATA)));
+    }
+    // V7：旧传奇存档沿用单位置数据时，读档后按对应年代名单补齐真实副位置。
+    if (STATE.mode === 'legend' && typeof repairLegendEraPositions === 'function') repairLegendEraPositions(STATE.eraStart);
+    _rngState = snap.rng || null;
+    _playerAges = snap.ages || {};
+    _playerGenes = snap.genes || {};
+    // V5：旧离线存档可能因 file:// 无法读取 JSON 而把库里等球星误判为 28 岁。
+    // 合并随页面加载的权威年龄表，并只向上修复明显偏小的现实球员年龄。
+    mergeBundledPlayerAgeRows();
+    repairLeagueAgesFromBundledData();
+    if (snap.rookieState) {
+      _starRookieQueue = JSON.parse(JSON.stringify(snap.rookieState.starQueue || []));
+      _usedRookieCandidateNames = Object.assign({}, snap.rookieState.usedCandidateNames || {});
+      _rookieNameSeq = snap.rookieState.rookieNameSeq || 0;
+    }
+    if (snap.hupuUser) {
+      HUPU_USER.nickname = snap.hupuUser.nickname || HUPU_USER.nickname;
+      HUPU_USER.avatar = snap.hupuUser.avatar || HUPU_USER.avatar;
+      HUPU_USER.isLogin = !!snap.hupuUser.isLogin;
+      HUPU_USER.source = snap.hupuUser.source || HUPU_USER.source;
+    }
+    regularSeasonRun = null;
+    resetBranchEventTransient();
+    if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.resetTransient();
+    oldModals.forEach(function(el) { el.remove(); });
+    clearLineupCache();
+    SAVE_SLOT_BASES[slot - 1] = saveSlotValue(raw);
+    renderAfterSaveLoad(snap.screen);
+    MANUAL_SAVE_META[slot] = { label:snap.label || '自动存档', savedAt:snap.savedAt || 0, mode:STATE.mode };
+  } catch (error) {
+    replaceSaveObject(STATE, previousState);
+    replaceSaveObject(NBA2K_DATA, previousLeague);
+    NBA2K_TEAMS.splice.apply(NBA2K_TEAMS, [0, NBA2K_TEAMS.length].concat(previousTeams));
+    replaceSaveObject(HUPU_USER, previousUser);
+    _rngState = previousRng;
+    _playerAges = previousAges;
+    _playerGenes = previousGenes;
+    _starRookieQueue = previousRookies;
+    _usedRookieCandidateNames = previousUsedNames;
+    _rookieNameSeq = previousRookieSeq;
+    regularSeasonRun = previousRun;
+    window.careerPreparedGame = previousMatch;
+    window.careerCoachResume = previousCoach;
+    seasonBranchDone = previousBranchDone;
+    offseasonResultDone = previousOffseasonDone;
+    SAVE_SLOT_BASES[slot - 1] = previousSaveBase;
+    if (previousScreen && !previousScreen.classList.contains('active')) showScreen(previousScreen.id);
+    oldModals.forEach(function(el) {
+      var replacement = document.getElementById(el.id);
+      if (replacement && replacement !== el) replacement.remove();
+      if (!el.isConnected) document.body.appendChild(el);
+    });
+    throw error;
+  }
+}
+
+async function manualLoadGame(slot) {
+  try {
+    // 点下恢复时，先等此前请求的保存完成。
+    await SAVE_WRITE_CHAIN.catch(function() {});
+    var raw = await storageGet(MANUAL_SAVE_KEYS[slot - 1]);
     if (raw == null || raw === '') {
+      showManualSaveToast('暂无自动存档');
+      return false;
+    }
+    var snap;
+    try { snap = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+    catch (error) { throw new Error('自动存档损坏'); }
+    if (snap && snap.c === 1) {
+      if (typeof DecompressionStream === 'undefined') throw new Error('当前浏览器不支持压缩存档');
+      try { snap = JSON.parse(await decompressText(snap.d)); }
+      catch (error) { throw new Error('自动存档解压失败'); }
+    }
+    validateSaveSnapshot(snap);
+    restoreSaveSnapshot(slot, raw, snap);
+    renderMenuSavePanel();
+    showManualSaveToast('已恢复上局游戏');
+    return true;
+  } catch (error) {
+    showManualSaveToast('读档失败：' + error.message);
+    return false;
+  }
+}
+
+async function manualClearSave(slot) {
+  try {
+    await SAVE_WRITE_CHAIN.catch(function() {});
+    var expected = SAVE_SLOT_BASES[slot - 1];
+    if (expected == null) {
       showManualSaveToast('暂无自动存档');
       return;
     }
-    storageSet(key, null).then(function() {
-      MANUAL_SAVE_META[slot] = null;
-      var trainingEl = document.getElementById('screen-training');
-      if (trainingEl && trainingEl.classList.contains('active')) renderTrainingCamp();
-      else if (document.getElementById('screen-roster-review') && document.getElementById('screen-roster-review').classList.contains('active')) showRosterReview();
-      renderMenuSavePanel();
-      refreshContinueActivityButton();
-      if (document.getElementById('load-menu-modal')) showLoadMenu();
-      showManualSaveToast('已清除自动存档');
-    });
-  });
+    await clearAutoSaveStorage(slot, expected);
+    var trainingEl = document.getElementById('screen-training');
+    if (trainingEl && trainingEl.classList.contains('active')) renderTrainingCamp();
+    else if (document.getElementById('screen-roster-review') && document.getElementById('screen-roster-review').classList.contains('active')) showRosterReview();
+    renderMenuSavePanel();
+    if (document.getElementById('load-menu-modal')) showLoadMenu();
+    showManualSaveToast('已清除自动存档');
+  } catch (error) {
+    showManualSaveToast('清除失败：' + error.message);
+  }
 }
 
 function renderAfterSaveLoad(targetScreen) {
+  if (STATE._pendingCareerArchive && STATE.career.retired) {
+    showCareerStats(1);
+    completeCareerArchive(STATE._pendingCareerArchive);
+    return;
+  }
+  if (STATE._retirementOfferPhase === 'contract') {
+    showRosterReview();
+    showContractRetirementChoice(true);
+    return;
+  }
+  if (STATE._retirementOfferPhase === 'pre-training' || STATE._retirementOfferPhase === 'post-training') {
+    showScreen(targetScreen || 'screen-training');
+    showPlayerRetirementChoice(true);
+    return;
+  }
   if (STATE._offseasonMarketStage && window.PP_MOD_V4) {
     showScreen('screen-training');
     PP_MOD_V4.resumeOffseasonMarket();
@@ -15022,7 +15135,9 @@ function renderAfterSaveLoad(targetScreen) {
   } else if (targetScreen === 'screen-career-honors') {
     showCareerHonors();
   } else if (targetScreen === 'screen-results') {
-    showSeasonResults();
+    if (isSeasonFinished()) showSeasonResults();
+    else if (STATE.season?.isPlayoffs) renderPlayoffs();
+    else backToSeason();
   } else if (targetScreen === 'screen-season' && STATE.season && Array.isArray(STATE.season.schedule)) {
     showScreen('screen-season');
     if (typeof renderSeasonScreenDOM === 'function') renderSeasonScreenDOM();
@@ -15031,9 +15146,8 @@ function renderAfterSaveLoad(targetScreen) {
     } else if (typeof showEndOfSeason === 'function') {
       showEndOfSeason();
     }
-  } else if (targetScreen === 'screen-playoffs' && STATE.season && STATE.season.playoffBracket) {
-    showScreen('screen-playoffs');
-    if (typeof renderPlayoffBracketUI === 'function') renderPlayoffBracketUI();
+  } else if (targetScreen === 'screen-playoffs' && STATE.season) {
+    renderPlayoffs();
   } else if (targetScreen === 'screen-awards') {
     showAwardsScreen();
   } else if (targetScreen !== 'screen-training' && STATE.season && STATE.season.schedule && STATE.season.schedule.length) {
@@ -15105,13 +15219,20 @@ function refreshContinueActivityButton() {
         b.classList.remove('is-waiting');
         b.textContent = '▶ 继续' + (b.id.indexOf('legend') >= 0 ? '传奇' : '生涯');
       });
+    }, function() {
+      document.querySelectorAll('.mode-continue-btn').forEach(function(b) {
+        b.classList.remove('is-waiting');
+        if (b.style.display !== 'none') b.textContent = '重试加载' + (b.id.includes('legend') ? '传奇' : '生涯');
+      });
     });
   }
 }
 
-function clearAutoSaveStorage() {
-  var slot = STATE.mode === 'legend' ? 2 : 1;
-  storageSet(MANUAL_SAVE_KEYS[slot - 1], null).then(function() {
+function clearAutoSaveStorage(slot, expected) {
+  return withCareerStorageLock(async function() {
+    await requireUnchangedSaveSlot(slot, expected);
+    await storageSet(MANUAL_SAVE_KEYS[slot - 1], null);
+    SAVE_SLOT_BASES[slot - 1] = null;
     MANUAL_SAVE_META[slot] = null;
     refreshContinueActivityButton();
   });
@@ -15184,20 +15305,26 @@ function sortCareerArchiveRecords(records) {
   });
 }
 
+async function readCareerArchive() {
+  var raw = await storageGet(CAREER_ARCHIVE_KEY);
+  if (raw == null || raw === '') return [];
+  var payload = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  var records = Array.isArray(payload) ? payload : payload && payload.records;
+  if (!Array.isArray(records)) throw new Error('生涯档案读取失败');
+  var normalized = records.map(normalizeCareerArchiveRecord);
+  if (normalized.some(function(record) { return !record; })) throw new Error('生涯档案记录损坏');
+  return sortCareerArchiveRecords(normalized);
+}
+
 function loadCareerArchive(force) {
   if (CAREER_ARCHIVE_READY && !force) return CAREER_ARCHIVE_READY;
-  CAREER_ARCHIVE_READY = storageGet(CAREER_ARCHIVE_KEY).then(function(raw) {
-    var payload = raw;
-    if (typeof payload === 'string') {
-      try { payload = JSON.parse(payload); } catch(e) { payload = null; }
-    }
-    var records = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.records) ? payload.records : []);
-    CAREER_ARCHIVE_CACHE = sortCareerArchiveRecords(records.map(normalizeCareerArchiveRecord).filter(Boolean));
+  CAREER_ARCHIVE_READY = readCareerArchive().then(function(records) {
+    CAREER_ARCHIVE_CACHE = records;
     refreshCareerArchiveButton();
     return CAREER_ARCHIVE_CACHE;
-  }).catch(function() {
-    CAREER_ARCHIVE_CACHE = [];
-    refreshCareerArchiveButton();
+  }).catch(function(error) {
+    CAREER_ARCHIVE_READY = null;
+    console.warn('[Save] 生涯档案读取失败:', error);
     return CAREER_ARCHIVE_CACHE;
   });
   return CAREER_ARCHIVE_READY;
@@ -15281,28 +15408,72 @@ function buildCareerArchiveRecord() {
 
 function saveCareerArchiveRecord(record) {
   record = normalizeCareerArchiveRecord(record);
-  if (!record) return Promise.resolve([]);
-  CAREER_ARCHIVE_WRITE_CHAIN = CAREER_ARCHIVE_WRITE_CHAIN.then(function() {
-    return loadCareerArchive(true).then(function(records) {
+  if (!record) return Promise.reject(new Error('缺少生涯档案记录'));
+  function writeRecord() {
+    return withCareerStorageLock(async function() {
+      var records = await readCareerArchive();
       var existing = records.find(function(item) { return item.id === record.id; });
       if (existing && existing.completedAt) record.completedAt = existing.completedAt;
       var next = records.filter(function(item) { return item.id !== record.id; });
       next.push(record);
-      CAREER_ARCHIVE_CACHE = sortCareerArchiveRecords(next);
-      return storageSet(CAREER_ARCHIVE_KEY, { v:1, records:CAREER_ARCHIVE_CACHE }).then(function() {
-        refreshCareerArchiveButton();
-        return CAREER_ARCHIVE_CACHE;
-      });
+      next = sortCareerArchiveRecords(next);
+      await storageSet(CAREER_ARCHIVE_KEY, { v:1, records:next });
+      CAREER_ARCHIVE_CACHE = next;
+      CAREER_ARCHIVE_READY = Promise.resolve(next);
+      refreshCareerArchiveButton();
+      return next;
     });
-  });
+  }
+  // 写入错误只拒绝本次操作，修复存储问题后队列可以继续。
+  CAREER_ARCHIVE_WRITE_CHAIN = CAREER_ARCHIVE_WRITE_CHAIN.then(writeRecord, writeRecord);
   return CAREER_ARCHIVE_WRITE_CHAIN;
 }
 
-function archiveCompletedCareer() {
-  if (!STATE.career || !STATE.career.retired || !STATE.career.legacy) return Promise.resolve(null);
-  var record;
-  try { record = buildCareerArchiveRecord(); } catch(e) { return Promise.resolve(null); }
-  return saveCareerArchiveRecord(record);
+async function archiveCompletedCareer() {
+  if (!STATE.career || !STATE.career.retired || !STATE.career.legacy) throw new Error('缺少退役生涯信息');
+  return saveCareerArchiveRecord(buildCareerArchiveRecord());
+}
+
+var careerArchiveCompletion = null;
+
+function showPendingCareerArchive(error) {
+  var modal = document.getElementById('career-archive-pending-modal');
+  if (!modal) {
+    document.body.insertAdjacentHTML('beforeend', '<div class="team-picker-overlay" id="career-archive-pending-modal"><div class="team-picker-modal"><div class="team-picker-header"><span>生涯归档</span></div><div style="padding:14px;"><p role="status" style="margin-bottom:12px;"></p><button class="btn btn-primary btn-sm" style="width:100%;" onclick="completeCareerArchive(STATE._pendingCareerArchive)">重试归档</button></div></div></div>');
+    modal = document.getElementById('career-archive-pending-modal');
+  }
+  modal.querySelector('[role="status"]').textContent = error ? '归档失败。' + error.message + ' 当前进度仍可重试。' : '正在保存生涯档案…';
+  modal.querySelector('button').style.display = error ? '' : 'none';
+}
+
+function completeCareerArchive(stage) {
+  if (careerArchiveCompletion) return careerArchiveCompletion;
+  var career = STATE.career;
+  var slot = STATE.mode === 'legend' ? 2 : 1;
+  STATE._pendingCareerArchive = stage;
+  showPendingCareerArchive();
+  careerArchiveCompletion = Promise.resolve().then(async function() {
+    // 先写可恢复的退休状态。写档失败时，保留上一次可用的续玩档。
+    var saved = await queueSaveSnapshot(slot, buildManualSaveSnapshot());
+    if (STATE.career !== career) return false;
+    await archiveCompletedCareer();
+    if (STATE.career !== career) return false;
+    await clearAutoSaveStorage(slot, saved);
+    if (STATE.career !== career) return false;
+    delete STATE._pendingCareerArchive;
+    var modal = document.getElementById('career-archive-pending-modal');
+    if (modal) modal.remove();
+    if (stage === 'retirement') showLegacyModal(0);
+    else showCareerStats(1);
+    return true;
+  }).catch(function(error) {
+    console.error('[Save] 生涯归档失败:', error);
+    if (STATE.career === career) showPendingCareerArchive(error);
+    return false;
+  }).finally(function() {
+    careerArchiveCompletion = null;
+  });
+  return careerArchiveCompletion;
 }
 
 function getCareerArchiveRank(recordId) {
@@ -15388,9 +15559,8 @@ function closeCareerArchive() {
 }
 
 setTimeout(function() {
-  refreshManualSaveMeta().then(function() {
-    renderMenuSavePanel();
-    refreshContinueActivityButton();
+  refreshManualSaveMeta().catch(function(error) {
+    console.warn('[Save] 无法读取存档列表:', error);
   });
   loadCareerArchive(false);
 }, 600);
@@ -15572,6 +15742,7 @@ function confirmTraining() {
   if (getPendingTrainingCost(pending) > calcTrainingPoints()) return;
   if (Object.keys(pending).some(function(key) { return ATTR_KEYS.indexOf(key) < 0 || !Number.isInteger(pending[key]) || pending[key] < 0 || pending[key] > 8 || STATE.attrs[key] + pending[key] > 99; })) return;
   STATE._trainingConfirmed = true;
+  STATE.career.trainingRecap = {season:STATE.career.seasonCount + 1, gains:Object.assign({},pending)};
   var skillSnap = (typeof PP_SKILLS !== 'undefined') ? PP_SKILLS.snapshotEffectiveLevels() : {};
   for (var k in pending) {
     if (pending.hasOwnProperty(k)) STATE.attrs[k] = (STATE.attrs[k] || 50) + pending[k];
@@ -15596,6 +15767,7 @@ function confirmTraining() {
   STATE.career.currentAge++;
   STATE._tpPending = {};
   consumeEventTrainingBank();
+  settleEndingSeasonStamina();
 
   if (shouldOfferPlayerRetirement()) {
     STATE._retirementOfferPhase = 'post-training';
@@ -15612,8 +15784,8 @@ function continueCareerAfterTraining() {
   evolveLeague();
   saveStandings();
   processDraft();
-  assignFreeAgents();
   processTrades();
+  assignFreeAgents();
   maybeMoveUserInOffseason(function () {
     if (typeof PP_SEASON_REPORT !== 'undefined' && PP_SEASON_REPORT.finalizeOffseasonRosterReport) PP_SEASON_REPORT.finalizeOffseasonRosterReport();
     finishOffseasonPipeline();
@@ -15625,6 +15797,7 @@ function finishOffseasonPipeline() {
     showCareerStats(1);
     return;
   }
+  reserveCareerRosterSpot();
   resetForNewSeason();
 
   // 跳转到阵容预览
@@ -15686,13 +15859,26 @@ function getPlayerRetirementRisk(age, attrs, ovr, context) {
 }
 
 function getCurrentPlayerLongevityContext() {
-  var mods = typeof getNextSeasonMods === 'function' ? getNextSeasonMods() : {};
-  var events = STATE.season && STATE.season.events || {};
+  var season = STATE.season || {};
+  if (season._endingLongevityContext) return season._endingLongevityContext;
+  var career = STATE.career || {};
+  // 旧版休赛期存档已清掉本季负荷，不能把新赛季选择补算到旧赛季。
+  var isOldOffseason = career.seasonCount > 0 &&
+    career.offseasonEventSeason === career.seasonCount && isSeasonFinished();
+  var mods = isOldOffseason ? {} : getNextSeasonMods();
+  var events = season.events || {};
   return {
     staminaLoad: Number(mods.staminaLoad) || 0,
     injuryRiskBonus: Number(mods.injuryRiskBonus) || 0,
     majorInjuryThisSeason: !!events.majorInjuryThisSeason
   };
+}
+
+function settleEndingSeasonStamina() {
+  if (!STATE.attrs || STATE.attrs.STA == null) return;
+  var load = getCurrentPlayerLongevityContext().staminaLoad;
+  var adjustment = load >= 3 ? -1 : (load <= -2 ? 1 : 0);
+  STATE.attrs.STA = Math.max(0, Math.min(12, (Number(STATE.attrs.STA) || 0) + adjustment));
 }
 
 function shouldOfferPlayerRetirement(randomFn) {
@@ -15706,7 +15892,9 @@ function shouldOfferPlayerRetirement(randomFn) {
   return rng() < risk;
 }
 
-function showPlayerRetirementChoice() {
+function showPlayerRetirementChoice(restoring) {
+  var previous = document.getElementById('player-retirement-choice');
+  if (previous) previous.remove();
   var c = STATE.career || {};
   var age = c.currentAge || 22;
   var canPlayMore = age <= PLAYER_CAREER_MAX_AGE;
@@ -15727,6 +15915,7 @@ function showPlayerRetirementChoice() {
   }
   html += '</div></div></div>';
   document.body.insertAdjacentHTML('beforeend', html);
+  if (!restoring && STATE._retirementOfferPhase) autoSaveGame();
 }
 
 function playOneMoreSeason() {
@@ -15757,7 +15946,7 @@ function announcePlayerRetirement() {
     if (modal) modal.remove();
   });
   var c = STATE.career;
-  if (!c) return;
+  if (!c || c.retired) return false;
   STATE._retirementOfferPhase = null;
   c.flags = c.flags || {};
   c.flags.retiredFromContractChoice = true;
@@ -15766,9 +15955,7 @@ function announcePlayerRetirement() {
   saveCurrentSeasonToCareer();
   c.retired = true;
   c.legacy = calculateLegacyResult();
-  archiveCompletedCareer();
-  clearAutoSaveStorage();
-  showLegacyModal(0);
+  return completeCareerArchive('retirement');
 }
 
 // ── 退役球衣：30 队专属文案 ──
@@ -17447,7 +17634,6 @@ function closeLegacyAndShow(next, jerseyIdx) {
 function finishLegacyStory() {
   var modal = document.getElementById('legacy-modal');
   if (modal) modal.remove();
-  archiveCompletedCareer();
   generateCareerPoster();
 }
 
@@ -17997,7 +18183,8 @@ function showContractOffers() {
   document.body.insertAdjacentHTML('beforeend', html);
 }
 
-function showContractRetirementChoice() {
+function showContractRetirementChoice(restoring) {
+  STATE._retirementOfferPhase = 'contract';
   var contractModal = document.getElementById('contract-modal');
   if (contractModal) contractModal.remove();
   var old = document.getElementById('contract-retirement-choice');
@@ -18013,12 +18200,15 @@ function showContractRetirementChoice() {
   html += '<button class="btn btn-secondary btn-sm" style="width:100%;" onclick="closeContractRetirementChoice()">返回合同选择</button>';
   html += '</div></div></div>';
   document.body.insertAdjacentHTML('beforeend', html);
+  if (!restoring) autoSaveGame();
 }
 
 function closeContractRetirementChoice() {
   var modal = document.getElementById('contract-retirement-choice');
   if (modal) modal.remove();
+  STATE._retirementOfferPhase = null;
   showContractOffers();
+  autoSaveGame();
 }
 
 function buildTeamCareerReviewData(team) {
@@ -18126,6 +18316,7 @@ function selectContractOption(team, years) {
     STATE.career.contract = clampCareerContractYears((STATE.career.flags && STATE.career.flags.freeAgentChoice === 'stay') ? 3 : 2, STATE.career.currentAge);
   }
   if (STATE.career && STATE.career.flags) STATE.career.flags.waived = false;
+  reserveCareerRosterSpot();
   if (window.PP_CAREER_EVENTS) PP_CAREER_EVENTS.renewContract({ sameTeam: !changedTeam });
   if (STATE.career && STATE.career.flags && STATE.career.flags.superstarRecruitInterest) {
     STATE.career.flags.lastSuperstarRecruitChoiceTeam = team;
@@ -18621,19 +18812,72 @@ function processDraft() {
     else if (idx < 14) rookie.contract = 2 + Math.floor(rngNext() * 3);
     else rookie.contract = 1 + Math.floor(rngNext() * 3);
 
-    var roster = NBA2K_DATA[t];
-    if (!roster) return;
-    var lowestIdx = -1, lowestOvr = 999;
-    roster.forEach(function(p, pi) {
-      if (p.name && p.name.indexOf('Rookie_') >= 0 && p.ovr < lowestOvr) {
-        lowestOvr = p.ovr; lowestIdx = pi;
-      }
-    });
-    if (lowestIdx >= 0) roster[lowestIdx] = rookie;
+    var roster = NBA2K_DATA[t] || (NBA2K_DATA[t] = []);
+    if (roster.length >= LEAGUE_ROSTER_CAP) {
+      var weakest = weakestLeaguePlayerIndex(roster);
+      if (weakest < 0) return;
+      releaseLeaguePlayer(roster.splice(weakest, 1)[0], t);
+    }
+    roster.push(rookie);
+    recordLeagueRookie(t, rookie);
   });
+  clearLineupCache();
 }
 
 // ==================== 自由球员系统 ====================
+var LEAGUE_ROSTER_CAP = 15;
+var LEAGUE_ROTATION_TARGET = 12;
+
+function weakestLeaguePlayerIndex(roster) {
+  return roster.reduce(function(weakest, player, i) {
+    if (player._isUser) return weakest;
+    return weakest < 0 || player.ovr < roster[weakest].ovr ? i : weakest;
+  }, -1);
+}
+
+function releaseLeaguePlayer(player, team) {
+  if (!player || player._isUser) return;
+  player._origTeam = team;
+  delete player._justSigned;
+  var pool = STATE._freeAgentPool || (STATE._freeAgentPool = []);
+  pool.push(player);
+}
+
+function recordLeagueRookie(team, rookie) {
+  var changes = STATE._leagueChanges;
+  if (!changes) return;
+  (changes.rookies || (changes.rookies = [])).push({ name: rookie.cname || rookie.name, team: team });
+  var teamChange = changes.teamChanges && changes.teamChanges[team];
+  if (team === STATE.careerTeam && teamChange) teamChange.rookies.push(rookie.cname || rookie.name);
+}
+
+// 主角只在排阵时加入。市场完成并确定签约球队后，为他保留一个正式名额。
+function reserveCareerRosterSpot() {
+  var team = STATE.careerTeam, roster = NBA2K_DATA[team];
+  if (!STATE._leagueChanges || !roster || !(STATE.career.contract > 0) || roster.some(p => p._isUser)) return;
+  if (roster.length === LEAGUE_ROSTER_CAP) {
+    var weakest = weakestLeaguePlayerIndex(roster);
+    if (weakest < 0) return;
+    releaseLeaguePlayer(roster.splice(weakest, 1)[0], team);
+    clearLineupCache();
+    syncUserStarterStatus();
+  }
+}
+
+function fillLeagueRosterVacancies() {
+  var year = getSeasonStartYear(((STATE.career && STATE.career.seasonCount) || 0) + 1);
+  NBA2K_TEAMS.forEach(function(team) {
+    var roster = NBA2K_DATA[team] || (NBA2K_DATA[team] = []);
+    while (roster.length < LEAGUE_ROSTER_CAP) {
+      var player = STATE.mode === 'legend' && window.PP_ERA_MODE
+        ? PP_ERA_MODE.generateRookie(team, year) : generateRookie();
+      player.contract = randomContractByAge(getLeaguePlayerAge(player));
+      roster.push(player);
+      recordLeagueRookie(team, player);
+    }
+  });
+}
+
 function randomContractByAge(age) {
   if (age <= 23) return 2 + Math.floor(rngNext() * 3);
   if (age <= 26) return 2 + Math.floor(rngNext() * 2);
@@ -18645,84 +18889,69 @@ function randomContractByAge(age) {
 function assignFreeAgents() {
   if (window.PP_MOD_V4 && PP_MOD_V4.applyRosterPriority) PP_MOD_V4.applyRosterPriority();
   var pool = STATE._freeAgentPool || [];
-  if (pool.length === 0) return;
-
-  if (!STATE._leagueChanges) STATE._leagueChanges = {};
-  if (!STATE._leagueChanges.freeSignings) STATE._leagueChanges.freeSignings = [];
-
-  if (window.PP_DEBUG) console.log('[FA] 自由球员分配:', pool.length, '人');
+  var changes = STATE._leagueChanges || (STATE._leagueChanges = { rookies: [], teamChanges: {} });
+  var signings = changes.freeSignings || (changes.freeSignings = []);
 
   pool.sort(function(a, b) { return b.ovr - a.ovr; });
-  var st = STATE._prevStandings;
-  var teams = NBA2K_TEAMS.slice().sort(function(a, b) {
-    var aw = (st && st[a] && st[a].wins) || 0, al = (st && st[a] && st[a].losses) || 0;
-    var bw = (st && st[b] && st[b].wins) || 0, bl = (st && st[b] && st[b].losses) || 0;
-    return (aw + al > 0 ? aw / (aw + al) : 0.5) - (bw + bl > 0 ? bw / (bw + bl) : 0.5);
-  });
-
-  // 本轮自由市场已签约 OVR ≥ 86 的球队（防扎堆）
-  var starSignedTeams = {};
-
-  pool.forEach(function(fa) {
-    if (!fa._origTeam && window.PP_DEBUG) console.log('[FA] 无_origTeam:', (fa.cname||fa.name), 'ovr:', fa.ovr);
+  var standings = STATE._prevStandings || {};
+  function winRate(team) {
+    var record = standings[team] || {};
+    var games = (record.wins || 0) + (record.losses || 0);
+    return games ? record.wins / games : 0.5;
+  }
+  var teams = NBA2K_TEAMS.slice().sort(function(a, b) { return winRate(a) - winRate(b); });
+  var starSignedTeams = new Set();
+  // 市场结束后仍未签约的球员，以及因签约腾位被裁的球员，下季可以继续尝试签约。
+  var unsigned = STATE._freeAgentPool = [];
+  while (pool.length) {
+    var fa = pool.shift();
     var pos = (fa.pos || 'SF').split('/')[0].trim();
-    for (var ti = 0; ti < teams.length; ti++) {
-      var t = teams[ti];
-      if (t === fa._origTeam) { if (window.PP_DEBUG) console.log('[FA] 跳过回原队:', (fa.cname||fa.name), fa._origTeam); continue; }
-      if (fa.ovr > 86) {
-        if (starSignedTeams[t]) { if (window.PP_DEBUG) console.log('[FA] 该队已签球星，跳过:', (fa.cname||fa.name), t); continue; }
-        var hasStar = false;
-        (NBA2K_DATA[t] || []).forEach(function(p) {
-          if (p !== fa && !p._isUser && canPlayPosition(p.pos || '', pos) && p.ovr >= 84) hasStar = true;
-        });
-        if (hasStar) continue;
-      }
-      var roster = NBA2K_DATA[t];
-      if (!roster || roster.length >= 12) continue;
-      var posCount = 0;
-      roster.forEach(function(p) {
-        if (canPlayPosition(p.pos || '', pos)) posCount++;
-      });
-      if (posCount < 2) {
-        roster.push(fa);
-        fa._justSigned = true;
-        if (!(Number(fa.contract) > 0)) fa.contract = randomContractByAge(getLeaguePlayerAge(fa));
-        if (fa.ovr > 86) starSignedTeams[t] = true;
-        STATE._leagueChanges.freeSignings.push({ name: fa.cname || fa.name, nameEN: fa.name, from: fa._origTeam, to: t, ovr: fa.ovr });
-        if (t === STATE.careerTeam) {
-          if (!STATE._leagueChanges.teamChanges) STATE._leagueChanges.teamChanges = {};
-          STATE._leagueChanges.teamChanges[t] = STATE._leagueChanges.teamChanges[t] || { retired: [], rookies: [], signings: [] };
-          STATE._leagueChanges.teamChanges[t].signings = STATE._leagueChanges.teamChanges[t].signings || [];
-          STATE._leagueChanges.teamChanges[t].signings.push(fa.cname || fa.name);
-        }
-        return;
-      }
+    var star = fa.ovr > 86;
+    function hasSpace(team) {
+      return NBA2K_DATA[team] && NBA2K_DATA[team].length < LEAGUE_ROSTER_CAP;
     }
-    // fallback
-    for (var fi = 0; fi < teams.length; fi++) {
-      var fb = teams[fi];
-      if (fb === fa._origTeam) { if (window.PP_DEBUG) console.log('[FA] fallback跳过回原队:', (fa.cname||fa.name), fa._origTeam); continue; }
-      if (fa.ovr > 86) {
-        if (starSignedTeams[fb]) continue;
-        var hasStarFB = false;
-        (NBA2K_DATA[fb] || []).forEach(function(p) {
-          if (p !== fa && !p._isUser && p.ovr >= 84) hasStarFB = true;
-        });
-        if (hasStarFB) continue;
-      }
-      var fbRoster = NBA2K_DATA[fb];
-      if (fbRoster && fbRoster.length < 12) {
-        fbRoster.push(fa);
-        fa._justSigned = true;
-        if (!(Number(fa.contract) > 0)) fa.contract = randomContractByAge(getLeaguePlayerAge(fa));
-        if (fa.ovr > 86) starSignedTeams[fb] = true;
-        STATE._leagueChanges.freeSignings.push({ name: fa.cname || fa.name, nameEN: fa.name, from: fa._origTeam, to: fb, ovr: fa.ovr });
-        break;
-      }
-    }
-  });
+    var team = teams.find(function(t) {
+      if (t === fa._origTeam || !hasSpace(t)) return false;
+      var samePosition = NBA2K_DATA[t].filter(function(p) { return canPlayPosition(p.pos || '', pos); });
+      if (star && (starSignedTeams.has(t) || samePosition.some(function(p) { return p.ovr >= 84; }))) return false;
+      return samePosition.length < 2;
+    }) || teams.find(function(t) {
+      return t !== fa._origTeam && hasSpace(t) && (!star || !starSignedTeams.has(t));
+    }) || teams.find(hasSpace);
 
-  STATE._freeAgentPool = [];
+    if (!team && star) {
+      // 满员时有实力进入轮换的球星仍可获得合同，腾位者进入自由市场。
+      var weakestOvr = fa.ovr;
+      var replacement = -1;
+      teams.forEach(function(t) {
+        var roster = NBA2K_DATA[t];
+        if (!roster) return;
+        var index = weakestLeaguePlayerIndex(roster);
+        if (index >= 0 && roster[index].ovr < weakestOvr) {
+          weakestOvr = roster[index].ovr;
+          replacement = index;
+          team = t;
+        }
+      });
+      if (team) releaseLeaguePlayer(NBA2K_DATA[team].splice(replacement, 1)[0], team);
+    }
+    if (!team) {
+      unsigned.push(fa);
+      continue;
+    }
+    NBA2K_DATA[team].push(fa);
+    fa._justSigned = true;
+    if (!(Number(fa.contract) > 0)) fa.contract = randomContractByAge(getLeaguePlayerAge(fa));
+    if (star) starSignedTeams.add(team);
+    signings.push({ name: fa.cname || fa.name, nameEN: fa.name, from: fa._origTeam, to: team, ovr: fa.ovr });
+    var teamChange = changes.teamChanges && changes.teamChanges[team];
+    if (team === STATE.careerTeam && teamChange) {
+      (teamChange.signings || (teamChange.signings = [])).push(fa.cname || fa.name);
+    }
+  }
+
+  fillLeagueRosterVacancies();
+  buildTopTransferDigest();
   clearLineupCache();
 }
 
@@ -19169,85 +19398,67 @@ function getLeagueAgeDevelopmentFactor(player, age, randomValue) {
 }
 window.getLeagueAgeDevelopmentFactor = getLeagueAgeDevelopmentFactor;
 
+function ageLeaguePlayer(p, team) {
+  var age = getLeaguePlayerAge(p);
+  var gene = getPlayerGene(p.name);
+  var volatility = gene.v;
+  var primeFloor = getEraPlayerPrimeFloor(p, age);
+  var ageFactor = getLeagueAgeDevelopmentFactor(p, age, rngNext());
+  var volFactor = (rngNext() - 0.5) * volatility * 0.6;
+  var randFactor = (rngNext() - 0.5) * 1.5;
+  var change = ageFactor * 0.5 + volFactor * 0.3 + randFactor * 0.2;
+  if (isMvpStar(p) && age <= 26) change += 0.6 + rngNext() * 0.8; // 重点新秀成长加速
+  // 传奇年代青年球员按“当前值到生涯峰值”的差距成长，避免新秀詹姆斯等数季原地踏步。
+  var peakOvr = Number(p._peakOvr) || 0;
+  change += getEraPlayerGrowthBonus(p, age, rngNext());
+  change += getEraPostPrimeDecline(p, age);
+  change = Math.round(change * 2) / 2;
+  var newOvr = Math.max(LEAGUE_PLAYABLE_OVR_FLOOR, Math.min(99, p.ovr + change));
+  if (peakOvr) newOvr = Math.min(peakOvr, newOvr);
+  // 巅峰保底只在 31 岁前硬生效；31 岁后按年龄曲线自然衰退。
+  if (primeFloor && age <= 31) newOvr = Math.max(primeFloor, newOvr);
+  if (newOvr !== p.ovr) {
+    var ratio = Math.round(newOvr) / p.ovr;
+    SIM_CONFIG.ATTR_LIST.forEach(function(attrKey) {
+      if (p[attrKey] != null) p[attrKey] = Math.max(25, Math.min(99, Math.round(p[attrKey] * ratio)));
+    });
+    p.ovr = Math.round(newOvr);
+  }
+  var retireChance = getLeagueRetirementChance(p, age);
+  if (rngNext() * 100 < retireChance) {
+    var changes = STATE._leagueChanges;
+    changes.retired.push({
+      name: p.cname || p.name, nameEN: p.name, ovr: p.ovr, team: team || p._origTeam, age: age
+    });
+    if (team === STATE.careerTeam && changes.teamChanges[team]) changes.teamChanges[team].retired.push(p.cname || p.name);
+    return false;
+  }
+  p._age = age + 1;
+  if (p.type === '新秀') p.type = '球员';
+  delete p._justSigned;
+  return true;
+}
+
 function evolveLeague() {
   STATE._leagueChanges = { retired: [], rookies: [], teamChanges: {}, trades: [] };
-  // 续航赛季结算：体能负荷高（≥3）磨损 1 点，管理得当（≤-2）回充 1 点；上限 12。
-  if (STATE.attrs && STATE.attrs.STA != null) {
-    var loadNow = Number(getNextSeasonMods().staminaLoad) || 0;
-    var staNow = Number(STATE.attrs.STA) || 0;
-    if (loadNow >= 3) staNow -= 1;
-    else if (loadNow <= -2) staNow += 1;
-    STATE.attrs.STA = Math.max(0, Math.min(12, staNow));
-  }
   var teams = typeof NBA2K_TEAMS !== 'undefined' ? NBA2K_TEAMS : [];
-  var incomingSeasonStart = getSeasonStartYear(((STATE.career && STATE.career.seasonCount) || 0) + 1);
+  var freeAgents = STATE._freeAgentPool = (STATE._freeAgentPool || []).filter(function(p) {
+    if (p.contract > 0) p.contract--;
+    return ageLeaguePlayer(p, null);
+  });
   teams.forEach(function(t) {
-    var roster = NBA2K_DATA[t];
-    if (!roster || !roster.length) return;
+    var roster = NBA2K_DATA[t] || [];
     STATE._leagueChanges.teamChanges[t] = { before: roster.length, retired: [], rookies: [], signings: [] };
-    var newRoster = [];
-    roster.forEach(function(p) {
-      var age = getLeaguePlayerAge(p);
-      var gene = getPlayerGene(p.name);
-      var volatility = gene.v;
-      var primeFloor = getEraPlayerPrimeFloor(p, age);
-      var ageFactor = getLeagueAgeDevelopmentFactor(p, age, rngNext());
-      var volFactor = (rngNext() - 0.5) * volatility * 0.6;
-      var randFactor = (rngNext() - 0.5) * 1.5;
-      var change = ageFactor * 0.5 + volFactor * 0.3 + randFactor * 0.2;
-      if (isMvpStar(p) && age <= 26) change += 0.6 + rngNext() * 0.8; // 重点新秀成长加速
-      // 传奇年代青年球员按“当前值到生涯峰值”的差距成长，避免新秀詹姆斯等数季原地踏步。
-      var peakOvr = Number(p._peakOvr) || 0;
-      change += getEraPlayerGrowthBonus(p, age, rngNext());
-      change += getEraPostPrimeDecline(p, age);
-      change = Math.round(change * 2) / 2;
-      var newOvr = Math.max(LEAGUE_PLAYABLE_OVR_FLOOR, Math.min(99, p.ovr + change));
-      if (peakOvr) newOvr = Math.min(peakOvr, newOvr);
-      // 巅峰保底只在 31 岁前硬生效；31 岁后按年龄曲线自然衰退。
-      if (primeFloor && age <= 31) newOvr = Math.max(primeFloor, newOvr);
-      if (newOvr !== p.ovr) {
-        var ratio = Math.round(newOvr) / p.ovr;
-        SIM_CONFIG.ATTR_LIST.forEach(function(attrKey) {
-          if (p[attrKey] != null) p[attrKey] = Math.max(25, Math.min(99, Math.round(p[attrKey] * ratio)));
-        });
-        p.ovr = Math.round(newOvr);
-      }
-      // 联盟球员同样按“年龄 × 当前能力”双判定；42 岁赛季结束后统一退役。
-      var retireChance = getLeagueRetirementChance(p, age);
-      if (rngNext() * 100 < retireChance) {
-        STATE._leagueChanges.retired.push({ name: p.cname || p.name, nameEN: p.name, ovr: p.ovr, team: t, age: age });
-        if (t === STATE.careerTeam && STATE._leagueChanges.teamChanges[t]) {
-          STATE._leagueChanges.teamChanges[t].retired.push(p.cname || p.name);
-        }
-        return;
-      }
-      p._age = age + 1; // 临时实验：球员年龄真实上涨，每年 +1
-      if (p.type === '新秀') p.type = '球员';
-      newRoster.push(p);
-    });
-    // 兼容旧存档：休赛期自动收缩到 NBA 标准的 15 人上限，并始终保留玩家本人。
-    if (newRoster.length > 15) {
-      newRoster.sort(function(a, b) {
-        if (!!a._isUser !== !!b._isUser) return a._isUser ? -1 : 1;
-        return (Number(b.ovr) || 0) - (Number(a.ovr) || 0);
-      });
-      newRoster = newRoster.slice(0, 15);
-    }
-    while (newRoster.length < 15) { // 休赛期名单补齐到 15 人
-      var rk = (STATE.mode === 'legend' && window.PP_ERA_MODE && typeof window.PP_ERA_MODE.generateRookie === 'function')
-        ? window.PP_ERA_MODE.generateRookie(t, Number(STATE.eraStart) + Number(STATE.career && STATE.career.seasonCount || 0))
-        : generateRookie();
-      rk._enterYear = STATE.mode === 'legend'
-        ? Number(STATE.eraStart) + Number(STATE.career && STATE.career.seasonCount || 0)
-        : incomingSeasonStart;
-      newRoster.push(rk);
-      STATE._leagueChanges.rookies.push({ name: rk.cname || rk.name, team: t });
-      if (t === STATE.careerTeam && STATE._leagueChanges.teamChanges[t]) {
-        STATE._leagueChanges.teamChanges[t].rookies.push(rk.cname || rk.name);
-      }
+    var newRoster = roster.filter(function(p) { return p._isUser || ageLeaguePlayer(p, t); });
+    // 兼容旧档的超额名单。裁下的球员进入市场，并保留玩家本人。
+    while (newRoster.length > LEAGUE_ROSTER_CAP) {
+      var weakest = weakestLeaguePlayerIndex(newRoster);
+      if (weakest < 0) break;
+      releaseLeaguePlayer(newRoster.splice(weakest, 1)[0], t);
     }
     NBA2K_DATA[t] = newRoster;
   });
+  clearLineupCache();
 
   // ── 合同初始化（一次性）──
   if (!STATE._contractsInited) {
@@ -19267,7 +19478,6 @@ function evolveLeague() {
   }
 
   // ── 合同扣减 + 留队判定 + 到期剥离 ──
-  var freeAgents = [];
   NBA2K_TEAMS.forEach(function(t) {
     var roster = NBA2K_DATA[t];
     if (!roster) return;
@@ -19275,6 +19485,7 @@ function evolveLeague() {
     var lineup = calcTeamLineup(t);
     var newRoster = [];
     roster.forEach(function(p) {
+      if (p._isUser) { newRoster.push(p); return; }
       if (p.contract === undefined) p.contract = 4;
       p.contract--;
       if (p.contract <= 0) {
@@ -19308,8 +19519,7 @@ function evolveLeague() {
           STATE._leagueChanges.stayed.push({ name: p.cname || p.name, team: t, years: p.contract });
         } else {
           // 离队进自由池
-          p._origTeam = t;
-          freeAgents.push(p);
+          releaseLeaguePlayer(p, t);
           STATE._leagueChanges.freeAgents = STATE._leagueChanges.freeAgents || [];
           STATE._leagueChanges.freeAgents.push({ name: p.cname || p.name, ovr: p.ovr, team: t, age: age, roleLeave: !!benchStar });
         }
@@ -19320,7 +19530,7 @@ function evolveLeague() {
     NBA2K_DATA[t] = newRoster;
   });
   STATE._leagueChanges.freeAgentCount = freeAgents.length;
-  STATE._freeAgentPool = freeAgents;
+  clearLineupCache();
 }
 
 var ROOKIE_NAMES = [
@@ -19629,15 +19839,27 @@ var ROOKIE_CANDIDATES = DRAFT_CLASS_2027
 function generateRookie() {
   var allPos = ['PG','SG','SF','PF','C'];
   var pos = allPos[Math.floor(rngNext() * allPos.length)];
-  var available = ROOKIE_CANDIDATES.filter(function(x) { return !_usedRookieCandidateNames[x.en]; });
-  if (available.length === 0) available = ROOKIE_CANDIDATES;
-  var pick = _starRookieQueue.length > 0
-    ? _starRookieQueue.shift()
-    : available[Math.floor(rngNext() * available.length)];
-  if (pick && pick.en) _usedRookieCandidateNames[pick.en] = true;
+  var occupied = new Set();
+  function addName(player) {
+    occupied.add(normalizePlayerIdentityKey(player.nameEN || player.nameEn || player.name));
+    var id = /^Rookie_(\d+)$/.exec(player.name || '');
+    if (id) _rookieNameSeq = Math.max(_rookieNameSeq, Number(id[1]));
+  }
+  NBA2K_TEAMS.forEach(function(team) { (NBA2K_DATA[team] || []).forEach(addName); });
+  (STATE._freeAgentPool || []).forEach(addName);
+  function unused(candidate) {
+    return !_usedRookieCandidateNames[candidate.en] && !occupied.has(normalizePlayerIdentityKey(candidate.en));
+  }
+  while (_starRookieQueue.length && !unused(_starRookieQueue[0])) _starRookieQueue.shift();
+  var available = ROOKIE_CANDIDATES.filter(unused);
+  var seq = ++_rookieNameSeq;
+  var pick = _starRookieQueue.length ? _starRookieQueue.shift() : available[Math.floor(rngNext() * available.length)];
+  if (pick) _usedRookieCandidateNames[pick.en] = true;
+  else pick = { en:'League Prospect ' + seq, cn:'虚构新秀 ' + seq };
   var ovr = pick.ovr || draftOvrByPick(pick.pick || 99); // 六位明星新秀先被抽出且 85 总评，其余按顺位分层
   var p = {
-    name: 'Rookie_' + (++_rookieNameSeq),
+    name: 'Rookie_' + seq,
+    _leaguePlayerId: 'rookie:' + seq,
     nameEN: pick.en,
     cname: pick.cn,
     pos: pos, height: '6\'7"', type: '新秀', ovr: ovr,
@@ -19653,8 +19875,9 @@ function generateRookie() {
 }
 
 // ==================== 启动 ====================
+window.PP_CAREER_BUILD = '20261213';
 window.__PP_bootStart = function () {
-  if (window.__PP_booted) return;
+  if (window.__PP_booted || window.__PP_incomplete) return;
   window.__PP_booted = true;
   renderModeSelect();
   renderPositionSelect();

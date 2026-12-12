@@ -10,7 +10,7 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
     ],
     career: [
         ['assets/js/perfect-player-skills.js?v=20260827-style-economy-v9', '球风技能'],
-      ['assets/js/perfect-player-awards.js?v=20261005-season-calendar-v4', '荣誉评选'],
+      ['assets/js/perfect-player-awards.js?v=20261213-career-v5', '荣誉评选'],
         ['assets/js/perfect-player-enhancements.js?v=20261005-review-fixes-v21', '成就特效']
     ],
     story: [
@@ -18,11 +18,11 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
       ['assets/js/perfect-player-story-events.js?v=20261007-round2-v15', '生涯剧情'],
       ['assets/js/perfect-player-era-story.js?v=20261004-era-story-v5', '年代主线'],
       ['assets/js/perfect-player-legend-challenge.js?v=20261007-round2-v13', '传奇挑战'],
-      ['assets/js/perfect-player-allstar.js?v=20261007-round2-v2', '全明星周末']
+      ['assets/js/perfect-player-allstar.js?v=20261213-career-v3', '全明星周末']
     ],
     live: [
     ['assets/js/perfect-player-live-court.js?v=20261005-review-fixes-v8', '俯瞰球场'],
-        ['assets/js/perfect-player-live-sim.js?v=20261007-round2-v23', '文字直播']
+        ['assets/js/perfect-player-live-sim.js?v=20261213-career-v24', '文字直播']
     ]
   };
 
@@ -115,7 +115,22 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
       }
       s.src = src;
       s.async = true;
-      s.onload = function () { finish(true); };
+      // onload 时脚本已执行。旧缓存里的同名模块可能已覆盖入口，拒绝时同步恢复。
+      var module = /perfect-player-(awards|allstar|live-sim)\.js\?/.exec(src);
+      var exportsByModule = {
+        awards:['calcSeasonAwards', 'PERFECT_PLAYER_AWARD_ENGINE'],
+        allstar:['PP_ALLSTAR'],
+        'live-sim':['PP_LIVE']
+      };
+      var before = module && exportsByModule[module[1]].map(function (key) { return [key,window[key]]; });
+      s.onload = function () {
+        if (module && window.__PP_builds && window.__PP_builds[module[1]] !== window.PP_CAREER_BUILD) {
+          before.forEach(function (pair) { window[pair[0]] = pair[1]; });
+          finish(false);
+          return;
+        }
+        finish(true);
+      };
       s.onerror = function () { finish(false); };
       timer = setTimeout(function () { finish(false); }, timeoutMs);
       document.head.appendChild(s);
@@ -214,7 +229,7 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
   }
 
   // 核心里的 showToast 在成就模块加载前是空函数；加载失败时正是它可能缺席，所以这里自己显示提示。
-  function showLoadFailure(message, retry) {
+  function showLoadFailure(message, retry, simulate) {
     var text = message || '加载失败，请检查网络后重试';
     var old = document.getElementById('pp-load-failure-toast');
     if (old && old.parentNode) old.parentNode.removeChild(old);
@@ -238,8 +253,16 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
       button.onclick = function () { remove(); retry(); };
       toast.appendChild(button);
     }
+    if (simulate) {
+      var fallback = button.cloneNode(false);
+      fallback.textContent = '简易模拟';
+      fallback.onclick = function () { remove(); simulate(); };
+      toast.appendChild(fallback);
+      toast.style.width = 'min(360px,94vw)';
+    } else {
+      timer = setTimeout(remove, typeof retry === 'function' ? 8000 : 3200);
+    }
     document.body.appendChild(toast);
-    timer = setTimeout(remove, typeof retry === 'function' ? 8000 : 3200);
   }
 
   function startBootGame() {
@@ -273,15 +296,24 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
         }
       };
       if (window.__PP_groupsReady(groups)) return run(false);
+      var gameSeason = name === 'liveOrSkipUserPack' ? STATE.season : null;
+      function afterSave(callback) {
+        if (gameSeason && STATE.season !== gameSeason) return;
+        if (gameSeason && homepageExitPromise) return homepageExitPromise.then(function() { return afterSave(callback); });
+        return callback();
+      }
       showGate(GATE_MSG[name] || '正在加载…');
       return window.__PP_ensure(groups).then(function () {
         hideGate();
         // 首次等待期间 awards/enhancements 可能已替换或包装全局函数，此时只跟进一次最新实现。
-        return run(true);
+        return afterSave(function() { return run(true); });
       }, function () {
         hideGate();
-        showLoadFailure('加载失败，请检查网络', function () { wrapped.apply(self, args); });
-        return undefined;
+        return afterSave(function() {
+          showLoadFailure(gameSeason ? '直播未加载，可重试或简易模拟本场' : '加载失败，请检查网络',
+            function () { afterSave(function() { wrapped.apply(self,args); }); },
+            gameSeason ? function () { afterSave(function() { run(false); }); } : null);
+        });
       });
     };
     wrapped._ppDeferred = true;
@@ -337,7 +369,7 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
 
   function registerServiceWorker() {
     if (!canRegisterServiceWorker()) return;
-    window.navigator.serviceWorker.register('sw.js?v=20261007-round2-v46', { updateViaCache:'none' }).catch(function () {});
+    window.navigator.serviceWorker.register('sw.js?v=20261213-career-v48', { updateViaCache:'none' }).catch(function () {});
   }
 
   function idleLoad() {
@@ -346,6 +378,7 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
   }
 
   function run() {
+    if (window.__PP_incomplete) { registerServiceWorker(); return; }
     set(90, '打开主菜单');
     try { startBootGame(); } catch (err) { console.error(err); }
     if (boot() && typeof boot().done === 'function') boot().done();
@@ -375,3 +408,4 @@ var POOL = 'assets/data/perfect-player-pool.json?v=20260825-retirement-floor-v10
     run();
   }
 })();
+if (window.__PP_builds) window.__PP_builds['boot'] = '20261213';

@@ -292,7 +292,7 @@
     usage *= 1 + (breakM - 1) * 0.18;
     usage = clamp(usage, 0.10, 0.36);
     var defensePressure = bp.defPressure;
-    var teamFGA = pace * 0.896;
+    var teamFGA = pace * bp.era.fga / bp.era.pace;
     var scoringAverage = productionRating((attr(attrs, 'threePT') + attr(attrs, 'MID') + attr(attrs, 'FIN')) / 3);
     var aggression = clamp(0.96 + (scoringAverage - 70) * 0.004, 0.78, 1.08);
     var scoringScale = (typeof USER_PLAYER_SCORING_SCALE === 'number') ? USER_PLAYER_SCORING_SCALE : 0.85;
@@ -307,7 +307,7 @@
     midW *= 1 + (midM - 1) * 0.55;
     finW *= 1 + (dunkM - 1) * 0.50 + (postM - 1) * 0.60 + (breakM - 1) * 0.28;
     if (bp.systemA && bp.systemA.three) threeW = Math.max(0.01, threeW + bp.systemA.three);
-    threeW *= plan.three; midW *= plan.mid; finW *= plan.rim;
+    threeW *= plan.three * (bp.era.threeRate / (1 - bp.era.threeRate)) / (0.36 / 0.64); midW *= plan.mid; finW *= plan.rim;
     var distTotal = Math.max(0.001, threeW + midW + finW);
     var form = 0;
     var midPressure = defensePressure * (1 - (midM - 1) * 0.7);
@@ -395,8 +395,9 @@
     }
     var averageAthletic = ((Number(powerA.athletic) || 60) + (Number(powerB.athletic) || 60)) / 2;
     var averageDepth = ((Number(powerA.depth) || 60) + (Number(powerB.depth) || 60)) / 2;
-    var pace = clamp(Math.round(99.4 + (averageAthletic - baseline.athletic) * 0.08 + (averageDepth - baseline.depth) * 0.02 +
-      ((Number(systemA.pace) || 0) + (Number(systemB.pace) || 0)) * 0.5 + gauss(0, 2.8)), 90, 109);
+    var era = getSeasonEnvironment();
+    var pace = clamp(Math.round(era.pace + (averageAthletic - baseline.athletic) * 0.08 + (averageDepth - baseline.depth) * 0.02 +
+      ((Number(systemA.pace) || 0) + (Number(systemB.pace) || 0)) * 0.5 + gauss(0, 2.8)), 80, 112);
     if (!options.neutralState && (teamA === STATE.careerTeam || teamB === STATE.careerTeam) && typeof getStyleSkillMu === 'function') {
       var paceAdj = 0;
       var tempoMu = getStyleSkillMu('tempo_master');
@@ -405,7 +406,7 @@
       if (tempoMu > 1) paceAdj += (tempoMu - 1) * 8;
       if (breakMu > 1) paceAdj += (breakMu - 1) * 10;
       if (postMu > 1) paceAdj -= (postMu - 1) * 8;
-      if (paceAdj) pace = clamp(Math.round(pace + paceAdj), 90, 109);
+      if (paceAdj) pace = clamp(Math.round(pace + paceAdj), 80, 112);
     }
     var edgeA = ((powerA.offense - baseline.offense) + modA.offense + (Number(systemA.offense) || 0)) - ((powerB.defense - baseline.defense) + modB.defense + (Number(systemB.defense) || 0));
     var edgeB = ((powerB.offense - baseline.offense) + modB.offense + (Number(systemB.offense) || 0)) - ((powerA.defense - baseline.defense) + modA.defense + (Number(systemA.defense) || 0));
@@ -413,8 +414,8 @@
     var depthEdge = ((Number(powerA.depth) || 60) - (Number(powerB.depth) || 60)) * (options.isPlayoff ? 0.00115 : 0.00075);
     var seedPts = (Number(options.seedBonus) || 0) * 0.65;
     var injuryPts = options.probMultiplier == null ? 0 : (Number(options.probMultiplier) - 1) * 28;
-    var efficiencyA = clamp(1.154 + edgeA * 0.0034 * playoffFactor + depthEdge + homeA - fatigueA * 0.012 + seedPts / pace + injuryPts / pace + (Number(systemA.three) || 0), 0.91, 1.36);
-    var efficiencyB = clamp(1.154 + edgeB * 0.0034 * playoffFactor - depthEdge + homeB - fatigueB * 0.012 - seedPts / pace + (Number(systemB.three) || 0), 0.91, 1.36);
+    var efficiencyA = clamp(era.efficiency + edgeA * 0.0034 * playoffFactor + depthEdge + homeA - fatigueA * 0.012 + seedPts / pace + injuryPts / pace + (Number(systemA.three) || 0), 0.79, 1.36);
+    var efficiencyB = clamp(era.efficiency + edgeB * 0.0034 * playoffFactor - depthEdge + homeB - fatigueB * 0.012 - seedPts / pace + (Number(systemB.three) || 0), 0.79, 1.36);
     var lineupA = options.customLineupA || (typeof calcTeamLineup === 'function' ? calcTeamLineup(teamA) : { starters: {}, bench: [], isUserStarter: false });
     var lineupB = options.customLineupB || (typeof calcTeamLineup === 'function' ? calcTeamLineup(teamB) : { starters: {}, bench: [], isUserStarter: false });
     // 12 人大名单，但实际轮换控制为 10 人（5 首发 + 5 替补），避免得分均摊。
@@ -429,7 +430,7 @@
     var bp = {
       teamA: teamA, teamB: teamB, teamAHome: teamAHome, isPlayoff: !!options.isPlayoff,
       powerA: powerA, powerB: powerB, baseline: baseline,
-      pace: pace, efficiencyA: efficiencyA, efficiencyB: efficiencyB,
+      era:era, pace: pace, efficiencyA: efficiencyA, efficiencyB: efficiencyB,
       edgeA: edgeA, edgeB: edgeB, modA: modA, modB: modB,
       systemA:systemA, systemB:systemB,
       matchPlan:!options.neutralState && options.isPlayoff && teamA === STATE.careerTeam && window.PP_CAREER_EVENTS && PP_CAREER_EVENTS.getMatchPlanModifiers ? PP_CAREER_EVENTS.getMatchPlanModifiers(teamB) : null,
@@ -444,8 +445,8 @@
       varianceB: clamp((options.isPlayoff ? 8.3 : 9.5) + (modB.variance || 0), 6.5, 13),
       styles: rollStyles()
     };
-    bp.tgtA = clamp(Math.round(bp.pace * bp.efficiencyA + gauss(0, bp.varianceA)), 80, 155);
-    bp.tgtB = clamp(Math.round(bp.pace * bp.efficiencyB + gauss(0, bp.varianceB)), 80, 155);
+    bp.tgtA = clamp(Math.round(bp.pace * bp.efficiencyA + gauss(0, bp.varianceA)), 58, 165);
+    bp.tgtB = clamp(Math.round(bp.pace * bp.efficiencyB + gauss(0, bp.varianceB)), 58, 165);
     if (!options.allStarExhibition) {
       bp.user = expectedUserLine(options.attrs || STATE.attrs || {}, bp, bp.isPlayoff);
       bp.userMins = bp.user.mins;
@@ -588,7 +589,7 @@
       if (userOn && !hasUser) {
         unit[unit.length - 1] = userPlayer;
       } else if (!userOn && hasUser) {
-        var fill = (stint === 'bench' ? bench : starters).filter(function (p) { return p && !p._isUser; })[0];
+        var fill = roster.find(function (p) { return p && !p._isUser && !unit.includes(p); });
         if (fill) {
           unit = unit.map(function (p) { return p && p._isUser ? fill : p; });
         }
@@ -602,7 +603,10 @@
       seen[id] = true;
       return true;
     });
-    while (unit.length < 5 && roster[unit.length]) unit.push(roster[unit.length]);
+    for (var i = 0; unit.length < 5 && i < roster.length; i++) {
+      var p = roster[i];
+      if (p && !seen[pid(p)] && (userOn || !p._isUser)) { unit.push(p); seen[pid(p)] = true; }
+    }
     return unit.slice(0, 5);
   }
 
@@ -826,7 +830,7 @@
     });
   }
 
-  function pickShotType(player, distHint, styles, systemThree, matchPlan) {
+  function pickShotType(player, distHint, styles, systemThree, matchPlan, threeRate) {
     var pos = posOf(player);
     var dist = (typeof SIM_CONFIG !== 'undefined' && SIM_CONFIG.SHOT_DIST[pos]) || { threePT: 0.3, MID: 0.22, FIN: 0.3 };
     var three = dist.threePT * (0.45 + Math.pow(skill01(attr(player, 'threePT')), 1.15) * 1.25);
@@ -837,6 +841,7 @@
       mid *= 1 + (st(styles, 'mid_craftsman') - 1) * 0.55;
       fin *= 1 + (st(styles, 'dunk_threat') - 1) * 0.50 + (st(styles, 'post_bully') - 1) * 0.60 + (st(styles, 'fast_break') - 1) * 0.28;
     }
+    if (threeRate) three *= (threeRate / (1 - threeRate)) / (0.36 / 0.64);
     if (systemThree) three = Math.max(0.01, three + systemThree);
     if (player && player._isUser && matchPlan) { three *= matchPlan.three; mid *= matchPlan.mid; fin *= matchPlan.rim; }
     if (distHint === 'three') { three *= 2.2; mid *= 0.6; fin *= 0.5; }
@@ -1355,15 +1360,16 @@
       else clock = irand(14, 18);
     }
     var bp = game.bp;
-    var done = game.possA + game.possB;
+    var done = game.possA + game.possB - (ctx.isOT ? game.startOtPoss : 0);
     var frac = ctx.isOT
       ? 1 - ctx.secLeft / 300
-      : 1 - remainingMins(ctx.q, ctx.secLeft, false, game) / 48;
-    var expectedDone = (ctx.isOT ? bp.pace * 10 / 48 : bp.pace) * 2 * clamp(frac, 0, 1);
-    if (done < expectedDone - 3) clock = Math.max(5, Math.round(clock * 0.84));
-    if (done > expectedDone + 3) clock = Math.round(clock * 1.12);
+      : 1 - remainingMins(ctx.q, ctx.secLeft, false, game) / (bp._gameMins || 48);
+    var expectedDone = (ctx.isOT ? bp.pace * 5 / 48 : bp.pace) * 2 * clamp(frac, 0, 1);
+    if (!bp._allStarExhibition) clock *= 94 / bp.pace;
+    if (done < expectedDone - 1) clock = Math.max(5, Math.round(clock * 0.84));
+    if (done > expectedDone + 4) clock = Math.round(clock * 1.12);
     if (ctx.clutch) clock = Math.min(clock, Math.max(4, ctx.secLeft - 0.2));
-    return Math.max(1.8, Math.min(clock, ctx.secLeft));
+    return Math.min(ctx.secLeft, Math.max(1.8, clock));
   }
 
   function pushPlay(game, ctx, name, text) {
@@ -2186,15 +2192,17 @@
       var udefP = ctx.defCourt.filter(function (p) { return p && p._isUser; })[0];
       if (udefP) {
         var udSkill = skill01(attr(udefP, 'PDEF') * 0.6 + attr(udefP, 'HAN') * 0.2 + attr(udefP, 'ATH') * 0.2);
-        tovRate = clamp(tovRate * (1 + udSkill * 0.45 * st(game.styles, 'steal_instinct')), 0.09, 0.22);
+        tovRate = clamp(tovRate * (1 + (udSkill - 0.67) * 0.25 + (st(game.styles, 'steal_instinct') - 1) * 0.25), 0.09, 0.22);
       }
     }
-    var orbRate = clamp(0.265 + offEdge * 0.003 + (fx.orb || 0), 0.16, 0.38);
+    var orbRate = clamp(0.295 + offEdge * 0.003 + (fx.orb || 0), 0.16, 0.38);
     var clock = possessionClock(ctx, ev, game);
     var form = (side === 'A' ? game.formA : game.formB) + gauss(0, 0.008);
     var rush = ctx.secLeft <= 6 ? -0.10 : 0;
 
     if (fx.tech && !labReb && !labShotOnly) {
+      var techLine = lineOf(game, ctx.defCourt[0]);
+      techLine.fta++; techLine.ftm++; techLine.pts++;
       addScore(game, ctx.defSide, 1, ctx.qIdx, ctx.isOT);
       rows.push({ kind: 'tech', tag: '罚球', tone: 'make', teamSide: ctx.defSide, text: '技术犯规罚球命中' });
       return { clock: Math.min(clock, 8), orb: false, rows: rows };
@@ -2306,7 +2314,7 @@
     else {
       var hint = fx.shot === 'three' ? 'threePT' : fx.shot;
       var system = ctx.side === 'A' ? game.bp.systemA : game.bp.systemB;
-      shot = hint || pickShotType(shooter, null, game.styles, system && system.three,game.bp.matchPlan);
+      shot = hint || pickShotType(shooter, null, game.styles, system && system.three, bp.matchPlan, bp._allStarExhibition ? 0 : bp.era.threeRate);
       if (shot === 'three') shot = 'threePT';
     }
     var evHint = eventActionHint(ev, fx);
@@ -2411,7 +2419,8 @@
       if (shot === 'FIN') userBoost *= (1 + (st(game.styles, 'dunk_threat') - 1) * 0.35);
       if (ctx.clutch) userBoost *= (1 + (st(game.styles, 'clutch_heart') - 1) * 0.45);
     }
-    var defP = bp.defPressure + (side === 'B' ? -bp.defPressure * 0.25 : 0) + defAdj * 0.04;
+    var defP = (side === 'A' ? bp.defPressure :
+      clamp((Number(bp.powerA.defense) - bp.baseline.defense) * 0.003, -0.035, 0.045)) + defAdj * 0.04;
     // 对位攻防（差值制）：对位人的防守 vs 进攻球员的进攻。
     // 防守明显强于对方进攻 → 压制对方命中；防守弱于对方进攻 → 对方获得加成（加成上限更小，影响有限）。
     if (matchup) {
@@ -2431,6 +2440,8 @@
     var pct = shotPctFor(shooter, shot, defP, form, clutchMul, userBoost);
     // 逐回合目标回补：增益大幅调低（旧 0.50/0.44 让比分被硬拽向目标，制造大量 1 分差与剧本式绝杀）。
     pct += (e - 1.154) * 0.24;
+    // 同一回合目标下，老年代减少三分，现代更强调空间和终结。
+    if (!bp._allStarExhibition) pct += (bp.era.efficiency - 1.02) * 0.09;
     pct += liveStaminaAdjust(ctx, shooter);
     if (ctx.home) pct += 0.005;
     pct += rush;
@@ -2441,6 +2452,7 @@
     var ftRate = clamp(0.07 + skill01(attr(shooter, 'FIN')) * 0.20 + skill01(attr(shooter, 'STR')) * 0.11 + skill01(attr(shooter, 'HAN')) * 0.06, 0.07, 0.62);
     if (shooter && shooter._isUser) ftRate = clamp(ftRate * 0.82 * st(game.styles, 'finisher') * (game.bp.matchPlan ? game.bp.matchPlan.foul : 1), 0.07, 0.62);
     var foulP = shot === 'FIN' ? ftRate * 0.82 : ftRate * 0.38;
+    if (!bp._allStarExhibition) foulP *= 0.60 * (bp.era.fta / bp.era.fga) / 0.26;
     if (fx.hack) foulP = 1;
     else if (fx.foul) foulP = Math.max(foulP, 0.72);
     var shootingFoul = chance(foulP);
@@ -2679,6 +2691,8 @@
 
   function applyOutcome(sess, ctx, outcome) {
     var game = sess.game;
+    // 终场前的不足一秒也计入本次在场时间。
+    if (sess.clock - outcome.clock <= 1.2) outcome.clock = sess.clock;
     addMins(game, ctx.courtA.concat(ctx.courtB), outcome.clock);
     sess.clock -= outcome.clock;
     sess.afterTimeout = false;
@@ -2711,8 +2725,10 @@
     var game = sess.game;
     var bp = game.bp;
     if (!sess.isOT && sess.q === 4 && bp._noOT && game.scoreA === game.scoreB) {
-      if (rand() < 0.5) game.scoreA++;
-      else game.scoreB++;
+      var side = rand() < 0.5 ? 'A' : 'B';
+      var line = lineOf(game, side === 'A' ? bp.rosterA[0] : bp.rosterB[0]);
+      line.fta++; line.ftm++; line.pts++;
+      addScore(game, side, 1, sess.qIdx, false);
     }
     var qA = sess.isOT ? game.otA : game.qA[sess.qIdx];
     var qB = sess.isOT ? game.otB : game.qB[sess.qIdx];
@@ -2742,6 +2758,7 @@
       return false;
     }
     if (game.bp._noOT) return false;
+    game.startOtPoss = game.possA + game.possB;
     game.ot++;
     game.thisOtA = clamp(Math.round(gauss(9, 2.2)), 4, 16);
     game.thisOtB = clamp(Math.round(gauss(9, 2.2)), 4, 16);
@@ -2794,6 +2811,7 @@
       highlight: game.ot > 0 || margin <= 3,
       keyEvents: keyEvents, ot: game.ot,
       teamA: { power: bp.powerA }, teamB: { power: bp.powerB },
+      possessions:(game.possA + game.possB) / 2,
       pace: bp.pace, possPerQ: Math.round(bp.pace / 4), expectedWinProb: expectedWinProb,
       home: bp.teamAHome,
       boxScore: {},
@@ -2802,7 +2820,9 @@
     result.boxScore[teamA] = toBox(game, teamA, bp.rosterA);
     result.boxScore[teamB] = toBox(game, teamB, bp.rosterB);
     var stats = toUserStats(game, bp);
-    if (typeof syncUserStatsIntoBoxScore === 'function') syncUserStatsIntoBoxScore(result, stats);
+    // 直播逐球数据是最终记录，不按得分二次反推投篮次数。
+    var userRow = result.boxScore[teamA].find(function(row) { return row.isUser; });
+    if (userRow) stats.mins = userRow.mins;
     applyProfile(game);
     sess.pack = { result: result, stats: stats, live: game, bp: bp };
     sess.done = true;
@@ -2864,7 +2884,7 @@
       var gg = options.game || sch.find(function (x) { return !x.simulated; });
       if (gg) {
         var gidx = sch.indexOf(gg);
-        options.fatigueA = gidx > 0 && sch[gidx - 1] && sch[gidx - 1].isB2B ? 1 : 0;
+        options.fatigueA = !options.isPlayoff && isBackToBack(sch,gidx) ? 1 : 0;
       }
     }
     if (options.teamAHome == null) {
@@ -2915,7 +2935,17 @@
   }
 
   function toBox(game, team, roster) {
-    return roster.map(function (p) {
+    var total = 5 * ((game.bp._gameMins || 48) + game.ot * 5);
+    var minutes = allocateIntegerTotal(total, roster.map(p => lineOf(game,p).mins));
+    var userIndex = roster.findIndex(p => p._isUser);
+    if (userIndex >= 0 && window.PP_CAREER_EVENTS && !game.bp._allStarExhibition) {
+      var cap = PP_CAREER_EVENTS.getModifiers().limit;
+      if (cap < 42 && minutes[userIndex] > cap) {
+        var sub = roster.findIndex((p,i) => i !== userIndex && minutes[i] < 48);
+        if (sub >= 0) { minutes[sub] += minutes[userIndex] - cap; minutes[userIndex] = cap; }
+      }
+    }
+    return roster.map(function (p,i) {
       var ln = lineOf(game, p);
       return {
         name: nm(p), pos: posOf(p),
@@ -2924,7 +2954,7 @@
         fgm: Math.round(ln.fgm), fga: Math.round(ln.fga),
         threeM: Math.round(ln.threeM), threeA: Math.round(ln.threeA),
         ftm: Math.round(ln.ftm), fta: Math.round(ln.fta),
-        mins: Math.max(0, Math.round(ln.mins)),
+        mins: minutes[i],
         isUser: !!p._isUser
       };
     });
@@ -3830,3 +3860,4 @@
     };
   };
 })();
+if (window.__PP_builds) window.__PP_builds['live-sim'] = '20261213';

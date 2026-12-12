@@ -279,6 +279,8 @@
       if (!finals) return '🏀 总决赛';
       return finals.winner === team ? '🏆 总冠军' : '🏀 总决赛 亚军';
     }
+    if (season.playInState && season.playInState.isEliminated &&
+        !results.some(function (result) { return result && result.isMySeries; })) return '🔥 附加赛 · 淘汰';
     if (madeBracket) {
       var userSeries = results.filter(function (result) {
         return result && (result.isMySeries || result.teamA === team || result.teamB === team);
@@ -288,7 +290,7 @@
         var roundName = ['首轮','分区半决赛','分区决赛','总决赛'][lastUserSeries.round] || '季后赛';
         return '🏀 ' + roundName + ' · ' + (lastUserSeries.winner === team ? '晋级' : '淘汰');
       }
-      return '🏀 第' + seed + '种子 · 季后赛';
+      return '🏀 第' + (season.playoffSeed || seed) + '种子 · 季后赛';
     }
     if (number(seed, 99) <= 10) {
       var playIn = season.playInState;
@@ -410,27 +412,20 @@
     return finale;
   }
 
+  function simulateLeaguePlayoffGame(teamA, teamB, game) {
+    var ctx = typeof getPlayoffSeriesGameContext === 'function' ? getPlayoffSeriesGameContext(teamA, teamB, game) : { seedBonus:0, teamAHome:game === 0 || game === 1 || game === 4 || game === 6 };
+    var result = simulateGameNew(teamA, teamB, ctx.seedBonus, null, { teamAHome:ctx.teamAHome, isPlayoff:true });
+    result.home = ctx.teamAHome;
+    return result;
+  }
+
   function ensureLeagueFinale() {
     if (typeof STATE === 'undefined' || !STATE || !STATE.season) return null;
     if (STATE.season.leagueFinale && STATE.season.leagueFinale.complete) return STATE.season.leagueFinale;
-    if (!STATE.season.playoffBracket || !STATE.season.otherBracket) {
-      if (typeof buildPlayoffBracket !== 'function' || typeof autoSimConferenceBracket !== 'function') return null;
-      var userConf = typeof getConference === 'function' ? getConference(STATE.careerTeam) : 'EAST';
-      var otherConf = userConf === 'EAST' ? 'WEST' : 'EAST';
-      var primary = STATE.season.playoffBracket || buildPlayoffBracket(userConf, STATE.season.playInState);
-      var other = STATE.season.otherBracket || buildPlayoffBracket(otherConf);
-      if (!primary.confChampion && (!primary.results || !primary.results.length)) autoSimConferenceBracket(primary);
-      if (!other.confChampion) autoSimConferenceBracket(other);
-      STATE.season.playoffBracket = primary;
-      STATE.season.otherBracket = other;
-    }
+    if (typeof isSeasonFinished !== 'function' || !isSeasonFinished() ||
+        typeof preparePlayoffBrackets !== 'function' || !preparePlayoffBrackets()) return null;
     var env = {
-      simulateGame:function (teamA, teamB, game) {
-        var ctx = typeof getPlayoffSeriesGameContext === 'function' ? getPlayoffSeriesGameContext(teamA, teamB, game) : { seedBonus:0, teamAHome:game === 0 || game === 1 || game === 4 || game === 6 };
-        var result = simulateGameNew(teamA, teamB, ctx.seedBonus, null, { teamAHome:ctx.teamAHome, isPlayoff:true });
-        result.home = ctx.teamAHome;
-        return result;
-      },
+      simulateGame:simulateLeaguePlayoffGame,
       teamName:function (team) { return typeof getTeamName === 'function' ? getTeamName(team) : team; },
       getRoster:getSimulationRoster,
       playerName:function () { return typeof getHupuDisplayName === 'function' ? getHupuDisplayName() : '我的球员'; }
@@ -826,6 +821,9 @@
 
   global.PP_SEASON_REPORT = {
     ensureLeagueFinale:ensureLeagueFinale,
+    completeConference:function (bracket) {
+      return completeConferenceBracket(bracket, { simulateGame:simulateLeaguePlayoffGame });
+    },
     calculateLegacyScorePreview:calculateLegacyScorePreview,
     renderLeagueFinaleCard:renderLeagueFinaleCard,
     renderLegacyScoreCard:renderLegacyScoreCard,
@@ -847,3 +845,4 @@
     }
   };
 })(typeof window !== 'undefined' ? window : globalThis);
+if (window.__PP_builds) window.__PP_builds['season-report'] = '20261213';

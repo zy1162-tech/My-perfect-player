@@ -47,13 +47,13 @@ html.pp-booting #app{visibility:hidden}
 <script src="assets/data/verified-headshots.js?v=20261002-verified-headshots-v2"></script>
   <link rel="preload" href="assets/data/historical/legend-team-rosters-local.js?v=20260824-legend-v4" as="script">
   <script defer src="assets/data/historical/legend-team-rosters-local.js?v=20260824-legend-v4"></script>
-  <link rel="preload" href="assets/js/perfect-player-boot.js?v=20261007-round2-boot-v33" as="script">
-  <script defer src="assets/js/perfect-player-boot.js?v=20261007-round2-boot-v33"></script>
+  <link rel="preload" href="assets/js/perfect-player-boot.js?v=20261213-career-boot-v35" as="script">
+  <script>window.__PP_builds = Object.create(null);</script>
   <link rel="stylesheet" href="assets/css/perfect-player.css?v=20261005-review-fixes-v3">
   <link rel="stylesheet" href="assets/css/perfect-player-season-report.css?v=20260826-season-report-v1">
 
 
-<link href="assets/css/perfect-player-premium.css?v=20261007-round2-v18" rel="stylesheet">
+<link href="assets/css/perfect-player-premium.css?v=20261213-career-v20" rel="stylesheet">
 </head>
 <body>
 
@@ -88,6 +88,7 @@ html.pp-booting #app{visibility:hidden}
       }
     },
     done: function(){
+      if (window.__PP_incomplete) return;
       var boot = document.getElementById('pp-boot');
       this.set(100, '进入球场');
       document.documentElement.classList.remove('pp-booting');
@@ -99,6 +100,7 @@ html.pp-booting #app{visibility:hidden}
     }
   };
   function failSafe(){
+    if (window.__PP_incomplete) return;
     if (!document.documentElement.classList.contains('pp-booting')) return;
     if (document.readyState !== 'complete') {
       setTimeout(failSafe, 4000);
@@ -161,7 +163,7 @@ html.pp-booting #app{visibility:hidden}
           } catch (e) {}
           return out;
         }
-        try { return dec(localStorage.getItem(scopedKey(key))); } catch (e) { return null; }
+        return dec(localStorage.getItem(scopedKey(key)));
       });
     }
   };
@@ -971,16 +973,16 @@ var Storage = {
   }
 };
 </script>
-<script src="assets/js/perfect-player-core.js?v=20261007-round2-v19"></script>
-<script src="assets/js/perfect-player-season-report.js?v=20261005-season-calendar-v6"></script>
-<script src="assets/js/perfect-player-mod-v4.js?v=20261005-review-fixes-v22"></script>
-<script src="assets/js/perfect-player-career-events.js?v=20261007-round2-v13"></script>
-<script src="assets/js/perfect-player-era-mode.js?v=20261007-round2-v38"></script>
+<script src="assets/js/perfect-player-core.js?v=20261213-career-v21"></script>
+<script src="assets/js/perfect-player-season-report.js?v=20261213-career-v7"></script>
+<script src="assets/js/perfect-player-mod-v4.js?v=20261213-career-v23"></script>
+<script src="assets/js/perfect-player-career-events.js?v=20261213-career-v14"></script>
+<script src="assets/js/perfect-player-era-mode.js?v=20261213-career-v39"></script>
 
 <!-- ====== 随机事件系统 — EVENT REGISTRY ====== -->
-<script src="assets/js/perfect-player-event-runtime.js?v=20261007-round2-v11"></script>
+<script src="assets/js/perfect-player-event-runtime.js?v=20261213-career-v12"></script>
 
-<script src="assets/js/perfect-player-poster.js?v=20261005-review-fixes-v4"></script>
+<script src="assets/js/perfect-player-poster.js?v=20261213-career-v5"></script>
 
 
 <!-- ====== 自选球队（本地，无激励视频）====== -->
@@ -1039,6 +1041,20 @@ async function watchAdToReroll() {
 }
 </script>
 
+<!-- 老离线壳可能返回带新地址的旧脚本。确认关键模块到齐后才开放读写。 -->
+  <script src="assets/js/perfect-player-boot.js?v=20261213-career-boot-v35"></script>
+<script>
+// 老缓存可能用同名旧文件响应新版地址。只有关键模块都执行完才允许读写生涯。
+if (window.PP_CAREER_BUILD !== '20261213' ||
+    !['boot','season-report','mod-v4','career-events','era-mode','event-runtime','poster']
+      .every(function (name) { return window.__PP_builds[name] === window.PP_CAREER_BUILD; }) ||
+    typeof window.PP_SEASON_REPORT?.completeConference !== 'function') {
+  window.__PP_incomplete = true;
+  document.getElementById('app').inert = true;
+  document.getElementById('pp-boot-card').innerHTML =
+    '<p>游戏更新未完成，存档已保留。</p><button type="button" class="btn btn-primary" onclick="location.reload()">联网后重试</button>';
+}
+</script>
 <!-- 征服联盟模块按项目需求移除 -->
 <script>
 (function(){
